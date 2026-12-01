@@ -881,6 +881,14 @@ pub struct Settings {
     #[serde(default)]
     pub memtable_prune_overwrites: bool,
 
+    /// Makes the callers of a write group insert their own entries into the
+    /// memtable, in parallel, instead of the writer and its helper threads.
+    /// The writer still orders the group and makes it visible.
+    ///
+    /// Default: false
+    #[serde(default)]
+    pub caller_inserts: bool,
+
     /// The block format for SST files. This is only available in tests
     /// to verify backward compatibility between V1 and V2 formats.
     #[cfg(test)]
@@ -916,7 +924,8 @@ impl std::fmt::Debug for Settings {
             .field("garbage_collector_options", &self.garbage_collector_options)
             .field("metric_level", &self.metric_level)
             .field("default_ttl_millis", &self.default_ttl_millis)
-            .field("memtable_prune_overwrites", &self.memtable_prune_overwrites);
+            .field("memtable_prune_overwrites", &self.memtable_prune_overwrites)
+            .field("caller_inserts", &self.caller_inserts);
         data.finish()
     }
 }
@@ -1148,6 +1157,7 @@ impl Default for Settings {
             default_ttl_millis: None,
             object_store_max_retries: None,
             memtable_prune_overwrites: false,
+            caller_inserts: false,
             #[cfg(test)]
             block_format: None,
         }
