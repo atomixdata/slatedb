@@ -105,14 +105,10 @@ async fn write_parts(
     while let Some((data, done)) = parts.recv().await {
         let result = match &failed {
             Some(err) => Err(Arc::clone(err)),
-            None => async {
-                for chunk in &data {
-                    writer.write(chunk.clone()).await?;
-                }
-                Ok::<_, io::Error>(())
-            }
-            .await
-            .map_err(Arc::new),
+            None => writer
+                .write_chunks(data.as_ref().to_vec())
+                .await
+                .map_err(Arc::new),
         };
         if let Err(err) = &result {
             failed = Some(Arc::clone(err));

@@ -6,14 +6,13 @@
 
 use std::fmt::Debug;
 use std::fs::TryLockError;
-use std::io;
+use std::io::{self, IoSlice, Write};
 use std::ops::Range;
 use std::path::Path;
 
 use crate::file_handle_cache::{read_exact_at_offset, FileHandleCache};
 use async_trait::async_trait;
 use bytes::Bytes;
-use tokio::io::AsyncWriteExt;
 
 /// Reads as much of `buf` at `offset` as the page cache holds, and returns the
 /// number of bytes read.
@@ -114,6 +113,16 @@ pub trait VfsWriter: Debug + Send {
     /// Appends `bytes` to the file.
     async fn write(&mut self, bytes: Bytes) -> io::Result<()>;
 
+    /// Appends `chunks` to the file, in order. The default calls
+    /// [`write`](Self::write) once per chunk. Implementations can override it
+    /// to write many chunks with fewer system calls.
+    async fn write_chunks(&mut self, chunks: Vec<Bytes>) -> io::Result<()> {
+        for chunk in chunks {
+            self.write(chunk).await?;
+        }
+        Ok(())
+    }
+
     /// Flushes buffered writes and waits for pending writes to complete.
     /// Call this once, after the last write.
     /// This does not guarantee that the contents survive a machine crash.
@@ -128,7 +137,8 @@ pub trait VfsLock: Debug + Send + Sync {}
 /// Range reads reuse open files and run in one blocking task per read.
 /// Clones share the cache of open files.
 /// The cache retains at most 1,000 open files by default.
-/// Writes are flushed before publication, without syncing them to disk.
+/// Each write runs in one blocking task and returns after the data is in the
+/// file, without syncing it to disk.
 #[derive(Debug, Clone)]
 pub struct StdVfs {
     file_handle_cache: FileHandleCache,
@@ -281,8 +291,10 @@ impl Vfs for StdVfs {
             .write(true)
             .create_new(true)
             .open(path)
-            .await?;
-        Ok(Box::new(StdVfsWriter { file }))
+            .await?
+            .into_std()
+            .await;
+        Ok(Box::new(StdVfsWriter { file: Some(file) }))
     }
 
     async fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -344,18 +356,57 @@ impl VfsLock for StdVfsLock {}
 
 #[derive(Debug)]
 struct StdVfsWriter {
-    file: tokio::fs::File,
+    /// `None` after a write is cancelled. The cancelled write can still run.
+    file: Option<std::fs::File>,
+}
+
+fn cancelled() -> io::Error {
+    io::Error::other("an earlier write to this file was cancelled")
 }
 
 #[async_trait]
 impl VfsWriter for StdVfsWriter {
     async fn write(&mut self, bytes: Bytes) -> io::Result<()> {
-        self.file.write_all(&bytes).await
+        self.write_chunks(vec![bytes]).await
+    }
+
+    async fn write_chunks(&mut self, chunks: Vec<Bytes>) -> io::Result<()> {
+        let mut file = self.file.take().ok_or_else(cancelled)?;
+        #[allow(clippy::disallowed_methods)]
+        let (file, result) = tokio::task::spawn_blocking(move || {
+            let result = write_all_vectored(&mut file, &chunks);
+            (file, result)
+        })
+        .await?;
+        self.file = Some(file);
+        result
     }
 
     async fn finish(&mut self) -> io::Result<()> {
-        self.file.flush().await
+        // Each write is complete when it returns, so nothing is buffered.
+        match self.file {
+            Some(_) => Ok(()),
+            None => Err(cancelled()),
+        }
     }
+}
+
+/// Writes all of `chunks` to `file`, with many chunks per system call.
+fn write_all_vectored(file: &mut std::fs::File, chunks: &[Bytes]) -> io::Result<()> {
+    let mut slices: Vec<IoSlice<'_>> = chunks.iter().map(|chunk| IoSlice::new(chunk)).collect();
+    let mut slices = slices.as_mut_slice();
+    // Skip leading empty chunks, so that a write of zero bytes is an error.
+    IoSlice::advance_slices(&mut slices, 0);
+    while !slices.is_empty() {
+        // `write_vectored` takes at most `IOV_MAX` slices per call.
+        match file.write_vectored(slices) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => IoSlice::advance_slices(&mut slices, n),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -403,6 +454,29 @@ mod tests {
         assert!(!vfs.warm(&paths[2]).await.unwrap());
         assert_eq!(vfs.file_handle_cache.len(), 2);
         assert_eq!(vfs.read_range(&paths[2], 0..1).await.unwrap(), "c");
+    }
+
+    #[tokio::test]
+    async fn should_write_chunks_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let vfs = StdVfs::new();
+        let path = dir.path().join("a");
+        // More chunks than one `writev` call takes, with some empty ones.
+        let chunks: Vec<Bytes> = (0..3000u32)
+            .map(|i| match i % 7 {
+                0 => Bytes::new(),
+                _ => Bytes::from(i.to_le_bytes().to_vec()),
+            })
+            .collect();
+
+        let mut writer = vfs.create(&path).await.unwrap();
+        writer.write_chunks(chunks.clone()).await.unwrap();
+        writer.write(Bytes::from_static(b"end")).await.unwrap();
+        writer.finish().await.unwrap();
+
+        let mut expected = chunks.concat();
+        expected.extend_from_slice(b"end");
+        assert_eq!(vfs.read(&path).await.unwrap(), expected);
     }
 
     #[tokio::test]
