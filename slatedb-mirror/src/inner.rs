@@ -237,9 +237,7 @@ impl Inner {
         payload: &PutPayload,
     ) -> io::Result<()> {
         let mut writer = self.vfs.create(path).await?;
-        for chunk in payload {
-            writer.write(chunk.clone()).await?;
-        }
+        writer.write_chunks(payload.as_ref().to_vec()).await?;
         writer.finish().await
     }
 
