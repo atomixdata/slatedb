@@ -1672,9 +1672,9 @@ mod tests {
             .unwrap();
 
         // The FlatBuffer form, and the memory of the decoded arrays. The arrays
-        // and the tree metadata use 152 bytes, and the tree has one node.
+        // and the tree metadata use 184 bytes, and the tree has one node.
         assert_eq!(88, index.data().len());
-        assert_eq!(152 + crate::format::sst_index::NODE_BYTES, index.size());
+        assert_eq!(184 + crate::format::sst_index::NODE_BYTES, index.size());
     }
 
     #[tokio::test]
