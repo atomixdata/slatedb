@@ -231,6 +231,13 @@ impl IndexArrays {
     fn len(&self) -> usize {
         self.block_offsets.len()
     }
+
+    /// Returns the first block with a non-empty index key: block 1, or block
+    /// 0 if it is the only block. SlateDB always writes an empty index key
+    /// for block 0, and every SST that it can read has one.
+    fn low_block(&self) -> usize {
+        1.min(self.len() - 1)
+    }
 }
 
 /// The number of entries below a target, and the number at or below it.
@@ -270,22 +277,16 @@ impl Count {
 pub(crate) const NODE_BYTES: usize = 128;
 
 /// The number of entries in one node. The first 8 bytes of a node hold the
-/// location of its shared prefix, and each entry is one `u64`.
+/// length of its shared prefix, and each entry is one `u64`.
 const NUM_ENTRIES_PER_NODE: usize = NODE_BYTES / size_of::<u64>() - 1;
 
-/// One node of a [`StaticBTree`]: the location of the shared prefix, then up
-/// to `NUM_ENTRIES_PER_NODE` entries, padded with `u64::MAX`.
-///
-/// The shared prefix is the start of the lower boundary key of the node, so
-/// its bytes are already in `index_keys`. The node stores only where they
-/// start there, and the prefix length.
+/// One node of a [`StaticBTree`]: the length of the shared prefix, then up to
+/// `NUM_ENTRIES_PER_NODE` entries, padded with `u64::MAX`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(C, align(128))]
 struct Node {
-    /// The start of the shared prefix in `index_keys`.
-    prefix_start: u32,
     /// The length of the shared prefix.
-    prefix_len: u32,
+    prefix_len: u64,
     /// The entries. Each entry holds the prefix value of the index key of one
     /// block. The padding is `u64::MAX`.
     entries: [u64; NUM_ENTRIES_PER_NODE],
@@ -294,32 +295,26 @@ struct Node {
 impl Node {
     /// Builds node `node_idx` of `level`.
     fn build(arrays: &IndexArrays, level: &Level, node_idx: usize) -> Self {
-        let (prefix_start, prefix_len) = level.node_prefix(arrays, node_idx);
-        let mut node = Node {
-            prefix_start,
-            prefix_len,
-            entries: [u64::MAX; NUM_ENTRIES_PER_NODE],
-        };
-        let skip = node.prefix_len();
-        for (entry, entry_idx) in node.entries.iter_mut().zip(level.node_entries(node_idx)) {
-            *entry = head(arrays.key(level.block(entry_idx)), skip);
+        let prefix_len = level.node_prefix_len(arrays, node_idx);
+        let mut entries = [u64::MAX; NUM_ENTRIES_PER_NODE];
+        for (entry, entry_idx) in entries.iter_mut().zip(level.node_entries(node_idx)) {
+            *entry = head(arrays.key(level.block(entry_idx)), prefix_len);
         }
-        node
+        Node {
+            prefix_len: prefix_len as u64,
+            entries,
+        }
     }
 
     fn prefix_len(&self) -> usize {
         self.prefix_len as usize
     }
 
-    /// Returns the bytes of the shared prefix, from `index_keys`.
-    fn prefix<'a>(&self, index_keys: &'a [u8]) -> &'a [u8] {
-        let start = self.prefix_start as usize;
-        &index_keys[start..start + self.prefix_len()]
-    }
-
-    /// Counts the entries of the node against `target`.
+    /// Counts the entries of the node against the prefix value of `key`. The
+    /// count includes the padding.
     #[inline]
-    fn count(&self, target: u64) -> Count {
+    fn count(&self, key: &[u8]) -> Count {
+        let target = head(key, self.prefix_len());
         let (mut lt, mut le) = (0, 0);
         for &entry in &self.entries {
             lt += usize::from(entry < target);
@@ -375,39 +370,27 @@ impl Level {
         entry_idx * self.stride
     }
 
-    /// Returns the shared prefix of node `node_idx`, as its start in
-    /// `index_keys` and its length: the common prefix of the boundary keys,
-    /// at the start of the lower boundary key.
-    fn node_prefix(&self, arrays: &IndexArrays, node_idx: usize) -> (u32, u32) {
-        let (lower_block, upper_block) = self.boundary_blocks(arrays, node_idx);
-        let len = common_prefix_len(arrays.key(lower_block), arrays.key(upper_block));
-        // A prefix is part of a key, and `decode_index` makes sure that all
-        // keys fit in `u32` positions.
-        (arrays.key_offsets[lower_block], len as u32)
-    }
-
-    /// Returns the blocks of the boundary keys of node `node_idx`.
+    /// Returns the length of the shared prefix of node `node_idx`: the common
+    /// prefix of its boundary keys.
     ///
-    /// Usually, the lower boundary key is the first key of the node, and the
-    /// upper boundary key is the first key of the next node on the level.
-    /// There are two special cases:
-    ///
-    /// 1. If the node starts with an empty key and has a second key, the lower
-    ///    boundary key is the second key.
-    /// 2. The last node of a level has no next node, so its upper boundary key
-    ///    is its own last key.
-    fn boundary_blocks(&self, arrays: &IndexArrays, node_idx: usize) -> (usize, usize) {
+    /// The lower boundary key is the first key of the node, and the upper
+    /// boundary key is the first key of the next node on the level. The first
+    /// and last node of a level use the bounds of the descent instead (see
+    /// [`StaticBTree::candidates`]): the key of [`IndexArrays::low_block`],
+    /// and the last index key.
+    fn node_prefix_len(&self, arrays: &IndexArrays, node_idx: usize) -> usize {
         let entries = self.node_entries(node_idx);
-        let mut lower_entry_idx = entries.start;
-        if arrays.key(self.block(lower_entry_idx)).is_empty() && entries.len() >= 2 {
-            lower_entry_idx += 1;
-        }
-        let upper_entry_idx = if entries.end < self.num_entries {
-            entries.end
+        let lower = if node_idx == 0 {
+            arrays.low_block()
         } else {
-            entries.end - 1
+            self.block(entries.start)
         };
-        (self.block(lower_entry_idx), self.block(upper_entry_idx))
+        let upper = if entries.end < self.num_entries {
+            self.block(entries.end)
+        } else {
+            arrays.len() - 1
+        };
+        common_prefix_len(arrays.key(lower), arrays.key(upper))
     }
 }
 
@@ -419,24 +402,21 @@ impl Level {
 /// node.
 ///
 /// The shared prefix of a node is the common prefix of its two boundary keys
-/// (see [`Level::boundary_blocks`]). The keys between the boundary keys all
+/// (see [`Level::node_prefix_len`]). The keys between the boundary keys all
 /// start with it. So the prefix values of the node use only the bytes after it.
 ///
-/// In most nodes, the search key is between the boundary keys, because the
-/// parent node sent the search there. So the search key also starts with the
-/// shared prefix, and the search skips it without a compare.
-///
-/// The first and the last node of a level are different. A search key below
-/// every index key reaches the first node, and a search key above every
-/// index key reaches the last node. Such a key can be outside the boundary
-/// keys. So in these two nodes, [`StaticBTree::count_first_or_last_node`]
-/// compares the search key with the prefix bytes first.
+/// The search handles a key outside `low_key..=high_key` before the descent.
+/// Every other key is between the boundary keys of each node that it reaches,
+/// so it starts with the shared prefix, and the search skips the prefix
+/// without a compare.
 #[derive(PartialEq, Eq)]
 struct StaticBTree {
     /// The levels of the tree, from the leaves to the root.
     levels: Box<[Level]>,
-    /// Whether the first index key is empty.
-    first_key_empty: bool,
+    /// A copy of the index key of [`IndexArrays::low_block`].
+    low_key: Box<[u8]>,
+    /// A copy of the last index key.
+    high_key: Box<[u8]>,
 }
 
 impl StaticBTree {
@@ -459,7 +439,8 @@ impl StaticBTree {
         }
         Self {
             levels: levels.into_boxed_slice(),
-            first_key_empty: arrays.key(0).is_empty(),
+            low_key: arrays.key(arrays.low_block()).into(),
+            high_key: arrays.key(n - 1).into(),
         }
     }
 
@@ -472,10 +453,21 @@ impl StaticBTree {
     /// Otherwise, every block before the range has an index key below `key`,
     /// and every block after it has an index key at or above `key`.
     fn candidates(&self, key: &[u8], inclusive: bool, arrays: &IndexArrays) -> Range<usize> {
+        // Every index key is below a key above `high_key`.
+        if key > &*self.high_key {
+            return arrays.len()..arrays.len();
+        }
+        // Only the empty first index key can be at or below a key below
+        // `low_key`.
+        if key < &*self.low_key {
+            return 0..arrays.low_block();
+        }
         let mut node_idx = 0;
         for (depth, level) in self.levels.iter().enumerate().rev() {
             let first_entry_idx = node_idx * NUM_ENTRIES_PER_NODE;
-            let count = self.count_node(level, node_idx, key, arrays);
+            let count = level.nodes[node_idx]
+                .count(key)
+                .clamp(level.node_entries(node_idx).len());
             if depth == 0 {
                 return (first_entry_idx + count.lt)..(first_entry_idx + count.le);
             }
@@ -498,58 +490,14 @@ impl StaticBTree {
         0..0
     }
 
-    /// Counts the entries of node `node_idx` of `level` against `key`. The
-    /// count leaves out the padding.
-    #[inline]
-    fn count_node(
-        &self,
-        level: &Level,
-        node_idx: usize,
-        key: &[u8],
-        arrays: &IndexArrays,
-    ) -> Count {
-        let node = &level.nodes[node_idx];
-        let is_first = node_idx == 0;
-        let is_first_or_last = is_first || node_idx + 1 == level.nodes.len();
-        let count = if is_first_or_last && node.prefix_len() > 0 {
-            self.count_first_or_last_node(node, key, node.prefix(&arrays.index_keys), is_first)
-        } else {
-            node.count(head(key, node.prefix_len()))
-        };
-        count.clamp(level.node_entries(node_idx).len())
-    }
-
-    /// Counts like [`Node::count`] in the first or last node of a level, where
-    /// the search key can be outside the boundary keys. `prefix` is the shared
-    /// prefix of the node.
-    fn count_first_or_last_node(
-        &self,
-        node: &Node,
-        key: &[u8],
-        prefix: &[u8],
-        is_first: bool,
-    ) -> Count {
-        if key.starts_with(prefix) {
-            return node.count(head(key, prefix.len()));
-        }
-        if key > prefix {
-            return Count::new(NUM_ENTRIES_PER_NODE, NUM_ENTRIES_PER_NODE);
-        }
-        // `key` is below every key of the node, except an empty first index
-        // key.
-        match (is_first && self.first_key_empty, key.is_empty()) {
-            (true, true) => Count::new(0, 1),
-            (true, false) => Count::new(1, 1),
-            (false, _) => Count::new(0, 0),
-        }
-    }
-
-    /// Returns the memory of the nodes, in bytes.
+    /// Returns the memory of the nodes and the key copies, in bytes.
     fn size(&self) -> usize {
         self.levels
             .iter()
             .map(|l| l.nodes.len() * size_of::<Node>() + size_of::<Level>())
             .sum::<usize>()
+            + self.low_key.len()
+            + self.high_key.len()
     }
 }
 
@@ -673,32 +621,23 @@ mod tests {
     /// Sorted keys that share a prefix, with an empty first index key, as
     /// `compute_index_key` makes them.
     fn sorted_keys() -> impl Strategy<Value = Vec<Vec<u8>>> {
-        sorted_keys_from(0u8..4, 1..200, Just(true))
+        sorted_keys_from(0u8..4, 1..200)
     }
 
     /// Like [`sorted_keys`], with suffix bytes from `bytes` and `count` keys.
-    /// The first index key is empty when `empty_first` gives `true`.
     fn sorted_keys_from(
         bytes: impl Strategy<Value = u8>,
         count: Range<usize>,
-        empty_first: impl Strategy<Value = bool>,
     ) -> impl Strategy<Value = Vec<Vec<u8>>> {
-        (
-            vec(any::<u8>(), 0..24),
-            vec(vec(bytes, 0..12), count),
-            empty_first,
-        )
-            .prop_map(|(shared, suffixes, empty_first)| {
-                let mut keys: Vec<Vec<u8>> = suffixes
-                    .into_iter()
-                    .map(|s| [shared.as_slice(), s.as_slice()].concat())
-                    .collect();
-                keys.sort();
-                if empty_first {
-                    keys[0] = Vec::new();
-                }
-                keys
-            })
+        (vec(any::<u8>(), 0..24), vec(vec(bytes, 0..12), count)).prop_map(|(shared, suffixes)| {
+            let mut keys: Vec<Vec<u8>> = suffixes
+                .into_iter()
+                .map(|s| [shared.as_slice(), s.as_slice()].concat())
+                .collect();
+            keys.sort();
+            keys[0] = Vec::new();
+            keys
+        })
     }
 
     #[test]
@@ -732,20 +671,24 @@ mod tests {
     #[test]
     fn should_count_node_entries() {
         let mut node = Node {
-            prefix_start: 0,
             prefix_len: 3,
             entries: [u64::MAX; NUM_ENTRIES_PER_NODE],
         };
         node.entries[..4].copy_from_slice(&[0, 5, 5, 9]);
         assert_eq!(node.prefix_len(), 3);
-        assert_eq!(node.count(0), Count::new(0, 1));
-        assert_eq!(node.count(5), Count::new(1, 3));
-        assert_eq!(node.count(7), Count::new(3, 3));
-        assert_eq!(node.count(10), Count::new(4, 4));
+        // A key whose prefix value is `value`: 3 prefix bytes, then `value`.
+        let key = |value: u64| [&b"pre"[..], &value.to_be_bytes()].concat();
+        assert_eq!(node.count(&key(0)), Count::new(0, 1));
+        assert_eq!(node.count(&key(5)), Count::new(1, 3));
+        assert_eq!(node.count(&key(7)), Count::new(3, 3));
+        assert_eq!(node.count(&key(10)), Count::new(4, 4));
         // The padding equals `u64::MAX`, so it counts as at or below it. The
         // search clamps the counts to the real entries.
-        assert_eq!(node.count(u64::MAX), Count::new(4, NUM_ENTRIES_PER_NODE));
-        assert_eq!(node.count(u64::MAX).clamp(4), Count::new(4, 4));
+        assert_eq!(
+            node.count(&key(u64::MAX)),
+            Count::new(4, NUM_ENTRIES_PER_NODE)
+        );
+        assert_eq!(node.count(&key(u64::MAX)).clamp(4), Count::new(4, 4));
     }
 
     #[test]
@@ -877,19 +820,19 @@ mod tests {
         let lower = &keys[NUM_ENTRIES_PER_NODE];
         let upper = &keys[2 * NUM_ENTRIES_PER_NODE];
         let prefix_len = common_prefix_len(lower, upper);
-        let index_keys = &index.inner.index_keys;
         assert_eq!(leaf.prefix_len(), prefix_len);
-        assert_eq!(leaf.prefix(index_keys), &lower[..prefix_len]);
         assert_eq!(leaf.entries[0], head(lower, prefix_len));
         // The first leaf starts with the empty key, so its lower boundary key
         // is key 1.
         assert_eq!(tree.levels[0].nodes[0].entries[0], 0);
         let first_len = common_prefix_len(&keys[1], &keys[NUM_ENTRIES_PER_NODE]);
         assert_eq!(tree.levels[0].nodes[0].prefix_len(), first_len);
-        assert_eq!(
-            tree.levels[0].nodes[0].prefix(index_keys),
-            &keys[1][..first_len]
-        );
+        // The last node of each level uses the last index key as its upper
+        // boundary key. The root is the first and last node of its level.
+        let root = &tree.levels[tree.levels.len() - 1].nodes[0];
+        assert_eq!(root.prefix_len(), common_prefix_len(&keys[1], &keys[301]));
+        assert_eq!(&*tree.low_key, keys[1].as_slice());
+        assert_eq!(&*tree.high_key, keys[301].as_slice());
         // Each upper entry holds the prefix value of the index key of a child,
         // at the prefix of its node.
         let upper_node = &tree.levels[1].nodes[0];
@@ -926,15 +869,6 @@ mod tests {
             check_search(&keys, targets)?;
         }
 
-        /// Without an empty first index key, as in a WAL SST.
-        #[test]
-        fn should_search_without_empty_first_key_like_binary_search(
-            keys in sorted_keys_from(0u8..4, 1..200, Just(false)),
-            targets in vec(vec(any::<u8>(), 0..16), 1..20),
-        ) {
-            check_search(&keys, targets)?;
-        }
-
     }
 
     proptest! {
@@ -947,7 +881,6 @@ mod tests {
             keys in sorted_keys_from(
                 prop_oneof![Just(0u8), Just(1), Just(0xFE), Just(0xFF)],
                 1..5000,
-                Just(true),
             ),
             targets in vec(vec(prop_oneof![Just(0u8), Just(1), Just(0xFE), Just(0xFF), any::<u8>()], 0..16), 1..20),
         ) {
