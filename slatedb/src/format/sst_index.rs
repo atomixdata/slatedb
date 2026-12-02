@@ -63,7 +63,7 @@ impl SsTableIndexOwned {
 
     /// Returns the offset of block `block` in the SST.
     pub(crate) fn offset(&self, block: usize) -> u64 {
-        self.inner.offsets[block]
+        self.inner.block_offsets[block]
     }
 
     /// Returns the index key of block `block`.
@@ -122,13 +122,13 @@ impl SsTableIndexOwned {
     pub(crate) fn size(&self) -> usize {
         let index_arrays = &self.inner;
         size_of::<IndexArrays>()
-            + index_arrays.offsets.len() * size_of::<u64>()
+            + index_arrays.block_offsets.len() * size_of::<u64>()
             + index_arrays
                 .encoded_lens
                 .as_ref()
                 .map_or(0, |l| l.len() * size_of::<u32>())
             + index_arrays.index_keys.len()
-            + index_arrays.key_ends.len() * size_of::<u32>()
+            + index_arrays.key_offsets.len() * size_of::<u32>()
             + index_arrays.tree.as_ref().map_or(0, |t| t.size())
     }
 
@@ -200,14 +200,14 @@ impl RangePartitionedKeySpace for SsTableIndexOwned {
 #[derive(PartialEq, Eq)]
 struct IndexArrays {
     /// The offset of each block in the SST.
-    offsets: Box<[u64]>,
+    block_offsets: Box<[u64]>,
     /// The encoded length of each block. `None` when every length is zero.
     encoded_lens: Option<Box<[u32]>>,
     /// The index key of each block, one after the other.
     index_keys: Box<[u8]>,
     /// The start of each key in `index_keys`, and then the end of the last
-    /// key. Key `i` is `index_keys[key_ends[i]..key_ends[i + 1]]`.
-    key_ends: Box<[u32]>,
+    /// key. Key `i` is `index_keys[key_offsets[i]..key_offsets[i + 1]]`.
+    key_offsets: Box<[u32]>,
     /// The tree over the prefix values, or `None` for an empty index.
     tree: Option<StaticBTree>,
 }
@@ -225,11 +225,11 @@ impl IndexArrays {
     }
 
     fn key(&self, block: usize) -> &[u8] {
-        &self.index_keys[self.key_ends[block] as usize..self.key_ends[block + 1] as usize]
+        &self.index_keys[self.key_offsets[block] as usize..self.key_offsets[block + 1] as usize]
     }
 
     fn len(&self) -> usize {
-        self.offsets.len()
+        self.block_offsets.len()
     }
 }
 
@@ -383,7 +383,7 @@ impl Level {
         let len = common_prefix_len(arrays.key(lower_block), arrays.key(upper_block));
         // A prefix is part of a key, and `decode_index` makes sure that all
         // keys fit in `u32` positions.
-        (arrays.key_ends[lower_block], len as u32)
+        (arrays.key_offsets[lower_block], len as u32)
     }
 
     /// Returns the blocks of the boundary keys of node `node_idx`.
@@ -591,17 +591,17 @@ fn decode_index(index: SsTableIndex<'_>) -> Result<IndexArrays, InvalidFlatbuffe
     let n = block_meta.len();
     let key_bytes: usize = block_meta.iter().map(|meta| meta.first_key().len()).sum();
 
-    let mut offsets = Vec::with_capacity(n);
+    let mut block_offsets = Vec::with_capacity(n);
     let mut encoded_lens = Vec::with_capacity(n);
     let mut index_keys = Vec::with_capacity(key_bytes);
-    let mut key_ends = Vec::with_capacity(n + 1);
-    key_ends.push(0);
+    let mut key_offsets = Vec::with_capacity(n + 1);
+    key_offsets.push(0);
     for meta in block_meta.iter() {
-        offsets.push(meta.offset());
+        block_offsets.push(meta.offset());
         encoded_lens.push(meta.encoded_len());
         index_keys.extend_from_slice(meta.first_key().bytes());
         // The verifier limits the size of the buffer that it accepts to 2 GiB.
-        key_ends.push(
+        key_offsets.push(
             u32::try_from(index_keys.len()).map_err(|_| InvalidFlatbuffer::ApparentSizeTooLarge)?,
         );
     }
@@ -611,10 +611,10 @@ fn decode_index(index: SsTableIndex<'_>) -> Result<IndexArrays, InvalidFlatbuffe
         Some(encoded_lens.into_boxed_slice())
     };
     let mut arrays = IndexArrays {
-        offsets: offsets.into_boxed_slice(),
+        block_offsets: block_offsets.into_boxed_slice(),
         encoded_lens,
         index_keys: index_keys.into_boxed_slice(),
-        key_ends: key_ends.into_boxed_slice(),
+        key_offsets: key_offsets.into_boxed_slice(),
         tree: None,
     };
     if n > 0 {
