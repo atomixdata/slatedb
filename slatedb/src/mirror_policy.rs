@@ -8,8 +8,10 @@
 //! The manifest tells the policy which SSTs to keep. When SlateDB reads or
 //! writes a manifest, the policy downloads the missing SSTs of that manifest
 //! before the call returns. When an SST is no longer in the newest manifest or
-//! in one of its checkpoints, the policy removes the local copy. The mirror
-//! writes each new compacted SST to both object storage and local disk.
+//! in one of its checkpoints, the policy removes the local copy. The first
+//! manifest also removes the local copies that an earlier process left, except
+//! the output of active compactions. The mirror writes each new compacted SST
+//! to both object storage and local disk.
 //!
 //! An optional segment predicate limits the mirror to some segments.
 
@@ -19,7 +21,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use log::warn;
+use log::{info, warn};
 use object_store::path::{Path, DELIMITER};
 use object_store::{Extensions, GetOptions, PutMode, PutMultipartOptions, PutOptions};
 use parking_lot::Mutex;
@@ -269,10 +271,13 @@ impl SlateDbMirrorPolicy {
             &versioned_manifest.manifest,
         ));
 
-        let newer = self
-            .state
-            .lock()
-            .is_manifest_newer_than_current(manifest_id);
+        let (newer, first) = {
+            let state = self.state.lock();
+            (
+                state.is_manifest_newer_than_current(manifest_id),
+                state.newest.is_none(),
+            )
+        };
 
         // A newer manifest downloads its selected SSTs and also keeps the
         // selected SSTs of its checkpoints. Read the checkpoints and run the
@@ -302,6 +307,16 @@ impl SlateDbMirrorPolicy {
         } else {
             None
         };
+        // The first manifest also evicts the local copies that an earlier
+        // process left, except the output of active compactions, which a
+        // worker that resumes them reads. Without the compaction state, the
+        // sweep waits for the next process.
+        let compaction_outputs = if first {
+            self.read_compaction_outputs(mirror, root, &versioned_manifest)
+                .await
+        } else {
+            None
+        };
 
         let to_download = {
             let mut state = self.state.lock();
@@ -313,13 +328,16 @@ impl SlateDbMirrorPolicy {
                 {
                     // Evictions are issued under the lock, so they reach the
                     // mirror in manifest order.
-                    //
-                    // TODO: On the first manifest, also evict the local copies
-                    // that an earlier process left, except the output of active
-                    // compactions. This needs a `MirrorHandle` method that
-                    // lists local copies. Until then, only the remote scan
-                    // removes them.
                     mirror.evict(state.retained.difference(&retained).cloned());
+                    if let (None, Some(compaction_outputs)) = (&state.newest, &compaction_outputs) {
+                        Self::evict_unreferenced(
+                            mirror,
+                            root,
+                            &versioned_manifest,
+                            &retained,
+                            compaction_outputs,
+                        );
+                    }
                     state.retained = retained;
                     state.parent_roots = versioned_manifest
                         .external_dbs()
@@ -516,6 +534,71 @@ impl SlateDbMirrorPolicy {
             root,
             &decode_manifest(&bytes)?,
         ))
+    }
+
+    /// Reads the compaction state and returns the SSTs that active compactions
+    /// wrote, or `None` if the state can't be read.
+    async fn read_compaction_outputs(
+        &self,
+        mirror: &MirrorHandle,
+        root: &Path,
+        manifest: &VersionedManifest,
+    ) -> Option<BTreeSet<Path>> {
+        let store = CompactionsStore::new(root, Arc::clone(mirror.remote()));
+        match store.try_read_latest_compactions().await {
+            Ok(Some(compactions)) => Some(self.compaction_outputs(root, manifest, &compactions)),
+            Ok(None) => Some(BTreeSet::new()),
+            Err(err) => {
+                warn!(
+                    "failed to read compactions, not evicting local SSTs that the first manifest \
+                     does not reference [error={err}]"
+                );
+                None
+            }
+        }
+    }
+
+    /// Evicts the local copies of compacted SSTs of `root` and its parents
+    /// that are neither in `retained` nor in `compaction_outputs`.
+    fn evict_unreferenced(
+        mirror: &MirrorHandle,
+        root: &Path,
+        manifest: &VersionedManifest,
+        retained: &BTreeSet<Path>,
+        compaction_outputs: &BTreeSet<Path>,
+    ) {
+        let resolvers: Vec<PathResolver> = std::iter::once(root.clone())
+            .chain(
+                manifest
+                    .external_dbs()
+                    .iter()
+                    .map(|external_db| Path::from(external_db.path.as_str())),
+            )
+            .map(PathResolver::from_root)
+            .collect();
+        let mut bytes = 0;
+        let unreferenced: BTreeSet<Path> = mirror
+            .local_objects()
+            .into_iter()
+            .filter(|(path, _)| {
+                !retained.contains(path)
+                    && !compaction_outputs.contains(path)
+                    && resolvers
+                        .iter()
+                        .any(|resolver| matches!(resolver.parse_table_id(path), Ok(Some(_))))
+            })
+            .map(|(path, size)| {
+                bytes += size;
+                path
+            })
+            .collect();
+        info!(
+            "evicting local SSTs that the first manifest does not reference [manifest_id={}, count={}, bytes={}]",
+            manifest.id(),
+            unreferenced.len(),
+            bytes
+        );
+        mirror.evict(unreferenced);
     }
 
     /// The SSTs that active compactions in selected segments wrote, including
@@ -913,6 +996,40 @@ mod tests {
             }
         }
 
+        /// The mirror and policy of a new process on the same directory and
+        /// remote store.
+        async fn reopen(self) -> Self {
+            let Self {
+                remote,
+                mirror,
+                _dir: dir,
+                ..
+            } = self;
+            drop(mirror);
+            let policy = SlateDbMirrorPolicy::builder()
+                .with_compactions_poll_interval(None)
+                .build();
+            let mirror =
+                ObjectStoreMirror::builder(dir.path(), Arc::clone(&remote), policy.clone())
+                    .with_remote_scan_interval(None)
+                    .build()
+                    .await
+                    .unwrap();
+            Self {
+                remote,
+                policy,
+                mirror,
+                _dir: dir,
+            }
+        }
+
+        async fn put_compactions(&self, bytes: Bytes) {
+            self.remote
+                .put(&compactions_file(1), bytes.into())
+                .await
+                .unwrap();
+        }
+
         async fn observe(&self, id: u64, manifest: &Manifest) -> object_store::Result<()> {
             self.policy
                 .observe(&manifest_file(id), &encode(manifest), &self.mirror.handle())
@@ -1101,6 +1218,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_observe_evicts_unreferenced_local_ssts_on_the_first_manifest() {
+        let fixture = Fixture::new(5, SlateDbMirrorPolicy::builder()).await;
+        // An earlier process downloaded every SST.
+        fixture
+            .observe(1, &manifest(&[1, 2, 3, 4, 5], &[]))
+            .await
+            .unwrap();
+        let fixture = fixture.reopen().await;
+        assert!((1..=5).all(|n| fixture.contains(n)));
+        // SST 4 is the output of a running compaction.
+        let compactions = Compactions::new(0).with_compactions(vec![compaction_with_output(
+            1,
+            CompactionStatus::Running,
+            &[4],
+        )]);
+        fixture
+            .put_compactions(FlatBufferCompactionsCodec {}.encode(&compactions))
+            .await;
+        let first = manifest(&[3], &[]);
+        fixture
+            .remote
+            .put(&manifest_file(2), encode(&first).into())
+            .await
+            .unwrap();
+
+        // The next process's first manifest references SST 2, and SST 3 through
+        // its checkpoint.
+        fixture
+            .observe(3, &with_checkpoints(manifest(&[2], &[]), &[2]))
+            .await
+            .unwrap();
+
+        assert!(wait_until(|| !fixture.contains(1) && !fixture.contains(5)).await);
+        assert!(fixture.contains(2) && fixture.contains(3) && fixture.contains(4));
+    }
+
+    #[tokio::test]
+    async fn test_observe_keeps_local_ssts_when_compactions_are_unreadable() {
+        let fixture = Fixture::new(2, SlateDbMirrorPolicy::builder()).await;
+        fixture.observe(1, &manifest(&[1, 2], &[])).await.unwrap();
+        let fixture = fixture.reopen().await;
+        fixture
+            .put_compactions(Bytes::from_static(b"not compactions"))
+            .await;
+
+        fixture.observe(2, &manifest(&[2], &[])).await.unwrap();
+
+        // SST 1 stays for the next process to sweep.
+        assert!(!wait_until(|| !fixture.contains(1)).await);
+    }
+
+    #[tokio::test]
     async fn test_observe_retains_checkpoint_ssts() {
         let fixture = Fixture::new(3, SlateDbMirrorPolicy::builder()).await;
         let first = manifest(&[1, 2], &[]);
@@ -1270,15 +1439,13 @@ mod tests {
             CompactionStatus::Scheduled,
             &[1],
         )]);
+        let bytes = FlatBufferCompactionsCodec {}.encode(&compactions);
+        fixture.put_compactions(bytes.clone()).await;
 
         // A standalone worker reads `.compactions` before any manifest.
         fixture
             .policy
-            .observe(
-                &compactions_file(1),
-                &FlatBufferCompactionsCodec {}.encode(&compactions),
-                &fixture.mirror.handle(),
-            )
+            .observe(&compactions_file(1), &bytes, &fixture.mirror.handle())
             .await
             .unwrap();
         assert!(fixture.contains(1));
