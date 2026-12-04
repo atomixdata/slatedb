@@ -88,8 +88,8 @@ pub(crate) struct DbInner {
     pub(crate) table_store: Arc<TableStore>,
     pub(crate) memtable_flusher: Arc<MemtableFlusher>,
     pub(crate) write_notifier: SafeSender<BatchWriterMessage>,
-    /// Whether callers insert their own grouped writes into the memtable (see
-    /// `SLATEDB_CALLER_INSERTS` in [`crate::batch_write`]).
+    /// Whether callers insert their own grouped writes into the memtable. See
+    /// [`Settings::caller_inserts`](crate::config::Settings::caller_inserts).
     pub(crate) caller_inserts: bool,
     pub(crate) db_stats: DbStats,
     /// Kept alive so the underlying `MetricsRecorder` is not dropped while
@@ -283,6 +283,7 @@ impl DbInner {
         let snapshot_manager = Arc::new(SnapshotManager::new(oracle.clone(), rand.clone()));
         let wal_observer = DbWalObserver::new(wal_observer, oracle.clone(), status_manager.clone());
 
+        let caller_inserts = settings.caller_inserts;
         let db_inner = Self {
             state,
             settings,
@@ -292,7 +293,7 @@ impl DbInner {
             table_store,
             wal_observer,
             write_notifier,
-            caller_inserts: crate::batch_write::caller_inserts_enabled(),
+            caller_inserts,
             db_stats,
             mono_clock,
             system_clock,
@@ -4933,6 +4934,39 @@ mod tests {
         kv_store.close().await.unwrap();
     }
 
+    /// With `caller_inserts`, the writes of a group insert their own entries,
+    /// and every write is readable after it returns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_caller_inserts_setting() {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let db = Arc::new(
+            Db::builder("/tmp/test_caller_inserts_setting", object_store)
+                .with_settings(Settings {
+                    caller_inserts: true,
+                    ..test_db_options(0, 1024 * 1024, None)
+                })
+                .build()
+                .await
+                .unwrap(),
+        );
+        assert!(db.inner.caller_inserts);
+
+        const NUM_KEYS: u32 = 256;
+        let writes = (0..NUM_KEYS).map(|key| {
+            let db = db.clone();
+            tokio::spawn(async move { db.put(key.to_be_bytes(), key.to_le_bytes()).await })
+        });
+        for write in join_all(writes).await {
+            write.unwrap().unwrap();
+        }
+        for key in 0..NUM_KEYS {
+            let value = db.get(key.to_be_bytes()).await.unwrap();
+            assert_eq!(value.as_deref(), Some(&key.to_le_bytes()[..]));
+        }
+
+        db.close().await.unwrap();
+    }
+
     #[tokio::test]
     #[cfg(feature = "wal_disable")]
     async fn test_disable_wal_after_wal_enabled() {
@@ -8593,6 +8627,7 @@ mod tests {
             default_ttl_millis,
             object_store_max_retries: None,
             memtable_prune_overwrites: false,
+            caller_inserts: false,
             block_format: None,
         }
     }

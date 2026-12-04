@@ -185,12 +185,13 @@ fn wait_until(done: impl Fn() -> bool) {
 }
 
 /// The memtable inserts of one write group, shared by the writer and the
-/// group's callers (`SLATEDB_CALLER_INSERTS=1`). Each write's entries sit in a
-/// slot inserted by whoever takes it first: its caller, once handed an
-/// [`InsertTicket`], or the writer, which inserts every slot no caller has
-/// taken once it has handed out the tickets. Callers that wake promptly insert
-/// in parallel; one that is slow to wake, or gone, costs no more than the
-/// writer inserting its entries itself.
+/// group's callers, with
+/// [`Settings::caller_inserts`](crate::config::Settings::caller_inserts). Each
+/// write's entries sit in a slot inserted by whoever takes it first: its
+/// caller, once handed an [`InsertTicket`], or the writer, which inserts every
+/// slot no caller has taken once it has handed out the tickets. Callers that
+/// wake promptly insert in parallel; one that is slow to wake, or gone, costs
+/// no more than the writer inserting its entries itself.
 ///
 /// With `prune`, each insert prunes the next older version of its key, so the
 /// writer uses a group only if no key is in two of its writes.

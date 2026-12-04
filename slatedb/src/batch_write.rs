@@ -63,16 +63,6 @@ const MEMTABLE_INSERT_TASKS_ENV: &str = "SLATEDB_MEMTABLE_INSERT_TASKS";
 /// The most queued writes the writer takes as one group.
 const MAX_GROUP_WRITES: usize = 4096;
 
-/// Environment variable: `1` makes the callers of a write group insert their
-/// own entries into the memtable, in parallel, instead of the writer and its
-/// helper threads. The writer still orders the group and makes it visible.
-const CALLER_INSERTS_ENV: &str = "SLATEDB_CALLER_INSERTS";
-
-/// Whether callers insert their own entries. See [`CALLER_INSERTS_ENV`].
-pub(crate) fn caller_inserts_enabled() -> bool {
-    std::env::var(CALLER_INSERTS_ENV).is_ok_and(|value| value == "1")
-}
-
 /// A batch with a sequence number and a place in the WAL, not yet in the
 /// memtable or visible to readers.
 struct PreparedWrite {
@@ -160,7 +150,8 @@ pub(crate) struct WriteBatchEventHandler {
     memtable_insert_tasks: usize,
     /// The helper threads for group inserts, started on the first group.
     insert_pool: Option<MemtableInsertPool>,
-    /// Whether a group's callers insert its entries. See [`CALLER_INSERTS_ENV`].
+    /// Whether a group's callers insert its entries. See
+    /// [`Settings::caller_inserts`](crate::config::Settings::caller_inserts).
     caller_inserts: bool,
 }
 
@@ -175,12 +166,13 @@ impl WriteBatchEventHandler {
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(memtable_insert_tasks)
             .max(1);
+        let caller_inserts = db_inner.caller_inserts;
         Self {
             db_inner,
             wal_writer,
             memtable_insert_tasks,
             insert_pool: None,
-            caller_inserts: caller_inserts_enabled(),
+            caller_inserts,
         }
     }
 

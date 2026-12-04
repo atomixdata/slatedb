@@ -2245,6 +2245,7 @@ mod tests {
             default_ttl_millis: None,
             object_store_max_retries: None,
             memtable_prune_overwrites: false,
+            caller_inserts: false,
             block_format: None,
         }
     }
