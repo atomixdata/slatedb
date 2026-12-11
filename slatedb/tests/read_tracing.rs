@@ -559,6 +559,7 @@ fn test_settings(with_compactor: bool) -> Settings {
         manifest_poll_interval: Duration::from_millis(50),
         min_filter_keys: 0,
         compactor_options: with_compactor.then(compactor_options),
+        pin_sst_metadata: true,
         ..Settings::default()
     }
 }

@@ -44,6 +44,8 @@ pub(crate) struct SstIteratorOptions {
     pub(crate) target_bytes_to_fetch: usize,
     pub(crate) cache_blocks: bool,
     pub(crate) cache_metadata: bool,
+    /// See [`crate::config::Settings::pin_sst_metadata`].
+    pub(crate) pin_metadata: bool,
     pub(crate) eager_spawn: bool,
     pub(crate) order: IterationOrder,
     pub(crate) prefix: Option<Bytes>,
@@ -58,6 +60,7 @@ impl Default for SstIteratorOptions {
             target_bytes_to_fetch: 1,
             cache_blocks: true,
             cache_metadata: true,
+            pin_metadata: false,
             eager_spawn: false,
             order: IterationOrder::Ascending,
             prefix: None,
@@ -668,7 +671,7 @@ impl<'a> InternalSstIterator<'a> {
     async fn ensure_metadata_loaded(&mut self) -> Result<(), SlateDBError> {
         if self.index.is_none() {
             let sst = &self.view.table_as_ref().sst;
-            let index = get_or_pin(&sst.pinned.index, self.options.cache_metadata, async || {
+            let index = get_or_pin(&sst.pinned.index, self.options.pin_metadata, async || {
                 self.table_store
                     .read_index(
                         sst,
@@ -918,7 +921,7 @@ impl<'a> FilterIterator<'a> {
     async fn read_filters(&self) -> Result<Arc<[NamedFilter]>, SlateDBError> {
         let sst = &self.inner.view().table_as_ref().sst;
         let options = &self.inner.options;
-        get_or_pin(&sst.pinned.filters, options.cache_metadata, async || {
+        get_or_pin(&sst.pinned.filters, options.pin_metadata, async || {
             self.inner
                 .table_store()
                 .read_filters(
@@ -1263,7 +1266,7 @@ fn block_fetch_panic_error(
 }
 
 /// Returns the value in `slot`, or else the value that `read` returns. With `pin`, a value that
-/// `read` returns also fills the slot. Only gets and scans call this, so other reads never pin.
+/// `read` returns also fills the slot. Only gets and scans set `pin`.
 async fn get_or_pin<T: Clone>(
     slot: &std::sync::OnceLock<T>,
     pin: bool,
@@ -1637,9 +1640,6 @@ mod tests {
 
         for cache_blocks in [false, true] {
             meta_cache.remove(&filter_key).await;
-            // A new handle has an empty pin slot, so its read reaches the
-            // meta cache.
-            let handle = SsTableView::identity(handle.sst.unpinned());
 
             let options = SstIteratorOptions {
                 cache_blocks,
@@ -1729,9 +1729,6 @@ mod tests {
 
         for cache_blocks in [false, true] {
             meta_cache.remove(&index_key).await;
-            // A new handle has an empty pin slot, so its read reaches the
-            // meta cache.
-            let handle = SsTableView::identity(handle.sst.unpinned());
 
             let options = SstIteratorOptions {
                 cache_blocks,
@@ -1765,6 +1762,33 @@ mod tests {
         let _ = iter.next().await.unwrap();
 
         assert!(meta_cache.get_index(&index_key).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_sst_iterator_pins_metadata_only_when_enabled() {
+        let table_store = bloom_filter_enabled_table_store(10);
+        let handle = build_single_block_sst(&table_store, &[b"key1", b"key2"]).await;
+
+        for pin_metadata in [false, true] {
+            let options = SstIteratorOptions {
+                pin_metadata,
+                ..Default::default()
+            };
+            let mut iter = SstIterator::for_key_with_stats_initialized(
+                &handle,
+                b"key1",
+                table_store.clone(),
+                options,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let _ = iter.next().await.unwrap();
+
+            assert_eq!(handle.sst.pinned.filters.get().is_some(), pin_metadata);
+            assert_eq!(handle.sst.pinned.index.get().is_some(), pin_metadata);
+        }
     }
 
     fn bloom_filter_enabled_table_store(filter_bits_per_key: u32) -> Arc<TableStore> {
@@ -2351,6 +2375,7 @@ mod tests {
                 target_bytes_to_fetch: 256 * 128,
                 cache_blocks: true,
                 cache_metadata: true,
+                pin_metadata: false,
                 eager_spawn: false,
                 order: IterationOrder::Ascending,
                 prefix: None,
@@ -2371,6 +2396,7 @@ mod tests {
                 target_bytes_to_fetch: 1,
                 cache_blocks: true,
                 cache_metadata: true,
+                pin_metadata: false,
                 eager_spawn: false,
                 order: IterationOrder::Ascending,
                 prefix: None,
@@ -3006,6 +3032,7 @@ mod tests {
             target_bytes_to_fetch: 3 * 128,
             cache_blocks: true,
             cache_metadata: true,
+            pin_metadata: false,
             eager_spawn: false,
             order,
             prefix: None,
@@ -3312,6 +3339,7 @@ mod tests {
                 target_bytes_to_fetch: 1,
                 cache_blocks: true,
                 cache_metadata: true,
+                pin_metadata: false,
                 eager_spawn: false,
                 order: IterationOrder::Ascending,
                 prefix: None,

@@ -38,9 +38,9 @@ pub struct SsTableHandle {
 /// Pinned SST filters and indexes (RFC 0037).
 ///
 /// Each handle from `SsTableHandle::new` gets an empty slot, and the clones of the handle share
-/// it. A get or scan that reads the filters or the index of an SST with `cache_metadata` on fills
-/// the slot, usually from the meta cache. Later gets and scans skip the meta cache. A flush, the
-/// compactor and cache warming read through the `TableStore` and fill no slot.
+/// it. When `Settings::pin_sst_metadata` is on, a get or scan that reads the filters or the index
+/// of an SST fills the slot, usually from the meta cache. Later gets and scans skip the meta
+/// cache. A flush, the compactor and cache warming fill no slot.
 ///
 /// The writer decodes the manifest again on each poll, and a decoded handle has an empty slot. The
 /// merge keeps each sorted run that the compactor did not change, with its slots. A run that a
@@ -87,12 +87,6 @@ impl SsTableHandle {
             format_version,
             info,
         }
-    }
-
-    /// A copy of this handle with an empty pin slot.
-    #[cfg(test)]
-    pub(crate) fn unpinned(&self) -> Self {
-        Self::new(self.id, self.format_version, self.info.clone())
     }
 
     /// Returns an estimate of the SST's on-disk size in bytes.

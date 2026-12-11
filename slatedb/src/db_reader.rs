@@ -255,6 +255,7 @@ impl DbReaderInner {
             Arc::clone(&mono_clock),
             oracle.clone(),
             merge_operator,
+            false,
         );
 
         let inner = Self {
@@ -3365,6 +3366,7 @@ mod tests {
             )),
             oracle.clone(),
             None,
+            false,
         );
         let status_manager = status_manager_for_core(&stored_manifest.manifest().core);
         let wal_reader = Arc::new(native_wal_reader(&wal_store, &status_manager));
@@ -3456,6 +3458,7 @@ mod tests {
             )),
             oracle.clone(),
             None,
+            false,
         );
         let wal_reader = Arc::new(native_wal_reader(&wal_store, &status_manager));
         DbReaderInner {
