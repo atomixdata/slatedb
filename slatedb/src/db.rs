@@ -168,6 +168,7 @@ impl DbInner {
             mono_clock.clone(),
             oracle.clone(),
             merge_operator.clone(),
+            settings.pin_sst_metadata,
         );
 
         let txn_manager = Arc::new(TransactionManager::new(oracle.clone(), rand.clone()));
@@ -8412,6 +8413,7 @@ mod tests {
             default_ttl_millis,
             object_store_max_retries: None,
             memtable_prune_overwrites: false,
+            pin_sst_metadata: false,
             block_format: None,
         }
     }

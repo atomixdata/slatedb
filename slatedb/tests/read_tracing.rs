@@ -206,7 +206,7 @@ async fn test_source_gets(db: &Db, output: &CapturedOutput) {
         assert_span(&log, "slatedb.read.memtable", trace_id, &[]);
         assert_no_span(&log, "slatedb.read.merge", trace_id);
         if let Some(level) = level {
-            assert_sst_spans(&log, trace_id, level);
+            assert_pinned_sst_spans(&log, trace_id, level);
             if level == "l0" {
                 for name in SST_SPAN_NAMES {
                     assert_no_sst_span_at_level(&log, name, trace_id, "sorted_run:");
@@ -243,7 +243,7 @@ async fn test_range_scan(db: &Db, output: &CapturedOutput) {
     assert_no_span(&scan_log, "slatedb.read.read_filters", "range-scan");
     assert_no_span(&scan_log, "slatedb.read.evaluate_filter", "range-scan");
     for level in ["l0", "sorted_run:"] {
-        assert_sst_index_and_data(&scan_log, "range-scan", level);
+        assert_pinned_sst_data(&scan_log, "range-scan", level);
     }
 }
 
@@ -271,7 +271,7 @@ async fn test_prefix_scan(db: &Db, output: &CapturedOutput) {
     assert_no_span(&prefix_log, "slatedb.read.read_filters", "prefix-scan");
     assert_no_span(&prefix_log, "slatedb.read.evaluate_filter", "prefix-scan");
     for level in ["l0", "sorted_run:"] {
-        assert_sst_index_and_data(&prefix_log, "prefix-scan", level);
+        assert_pinned_sst_data(&prefix_log, "prefix-scan", level);
     }
 }
 
@@ -300,7 +300,7 @@ async fn test_recency_scan(db: &Db, output: &CapturedOutput) {
     assert_no_span(&recency_log, "slatedb.read.read_filters", "recency-scan");
     assert_no_span(&recency_log, "slatedb.read.evaluate_filter", "recency-scan");
     for level in ["l0", "sorted_run:"] {
-        assert_sst_index_and_data(&recency_log, "recency-scan", level);
+        assert_pinned_sst_data(&recency_log, "recency-scan", level);
     }
 }
 
@@ -324,7 +324,7 @@ async fn test_info_level(db: &Db) {
     assert_root(&info_log, "info-get");
     assert_merge_spans(&info_log, "info-get");
     for level in ["l0", "sorted_run:"] {
-        assert_sst_spans(&info_log, "info-get", level);
+        assert_pinned_sst_spans(&info_log, "info-get", level);
     }
     assert!(
         span_lines(&info_log, "slatedb.read.memtable", "info-get")
@@ -444,6 +444,31 @@ fn assert_sst_spans(log: &str, trace_id: &str, level: &str) {
     assert_sst_index_and_data(log, trace_id, level);
 }
 
+/// The first get of an SST pins its filters and index on its handle. A later
+/// read of that handle probes the pinned filters and reads only blocks.
+fn assert_pinned_sst_spans(log: &str, trace_id: &str, level: &str) {
+    assert_sst_span(
+        log,
+        "slatedb.read.evaluate_filter",
+        trace_id,
+        level,
+        |fields| fields.get("filter_name") == Some(&"_bf") && fields.get("result") == Some(&"true"),
+    );
+    assert_no_sst_span_at_level(log, "slatedb.read.read_filters", trace_id, level);
+    assert_pinned_sst_data(log, trace_id, level);
+}
+
+fn assert_pinned_sst_data(log: &str, trace_id: &str, level: &str) {
+    assert_no_sst_span_at_level(log, "slatedb.read.read_index", trace_id, level);
+    assert_sst_span(
+        log,
+        "slatedb.read.read_blocks",
+        trace_id,
+        level,
+        has_block_activity,
+    );
+}
+
 fn assert_sst_index_and_data(log: &str, trace_id: &str, level: &str) {
     assert_sst_span(
         log,
@@ -534,6 +559,7 @@ fn test_settings(with_compactor: bool) -> Settings {
         manifest_poll_interval: Duration::from_millis(50),
         min_filter_keys: 0,
         compactor_options: with_compactor.then(compactor_options),
+        pin_sst_metadata: true,
         ..Settings::default()
     }
 }
