@@ -4,11 +4,12 @@ use crate::db_state::{FilterFormat, SsTableInfo, SsTableInfoCodec, SstType};
 use crate::error::SlateDBError;
 use crate::filter_policy::{BloomFilterPolicy, FilterPolicy, NamedFilter};
 use crate::flatbuffer_types::{
-    BlockMeta, FlatBufferSsTableInfoCodec, SsTableIndex, SsTableIndexArgs, SsTableIndexOwned,
+    BlockMeta, FlatBufferSsTableInfoCodec, SsTableIndex, SsTableIndexArgs,
 };
 use crate::format::block::{Block, BlockBuilderV1};
 use crate::format::block_v2::BlockBuilderV2;
 use crate::format::row;
+use crate::format::sst_index::SsTableIndexOwned;
 use crate::sst_stats::{BlockStats, SstStats};
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes};

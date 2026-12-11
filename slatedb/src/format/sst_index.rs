@@ -7,17 +7,16 @@
 //!
 //! 1. Flat arrays. Each field has its own array. All index keys are in one
 //!    buffer, with an array of start positions.
-//! 2. A static B+ tree over prefix values. Each node has 128 bytes, aligned to
+//! 2. A static B+ tree over heads. Each node has 128 bytes, aligned to
 //!    cache lines. Each node has its own shared prefix: the common prefix of
 //!    its boundary keys.
-//!    The prefix value of a key in a node is the 8 bytes of the key after that
+//!    The head of a key in a node is the 8 bytes of the key after that
 //!    prefix, padded with zeros and read as a big-endian `u64`.
 //!
-//! A search finds the candidate blocks: the blocks whose prefix value equals
-//! the prefix value of the key. The search goes down one node on each level,
-//! and the prefix values decide which child to go to. Only ties in the prefix
-//! values need an index key compare. In the leaf level, the tied blocks are
-//! the candidate blocks.
+//! A search finds the candidate blocks: the blocks whose head equals the head
+//! of the key. The search goes down one node on each level, and the heads
+//! decide which child to go to. Only ties in the heads need an index key
+//! compare. In the leaf level, the tied blocks are the candidate blocks.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -33,7 +32,7 @@ use crate::partitioned_keyspace::RangePartitionedKeySpace;
 /// The decoded index of an SST: one entry for each data block, in block order.
 #[derive(PartialEq, Eq, Clone)]
 pub(crate) struct SsTableIndexOwned {
-    inner: Arc<IndexArrays>,
+    inner: Arc<DecodedIndex>,
 }
 
 impl SsTableIndexOwned {
@@ -81,6 +80,10 @@ impl SsTableIndexOwned {
     }
 
     /// Encodes the index as an `SsTableIndex` FlatBuffer.
+    ///
+    /// TODO: The disk cache uses this, so each disk cache write builds the
+    /// FlatBuffer again. RFC 0038 plans to store the arrays in the disk cache
+    /// instead.
     pub(crate) fn data(&self) -> Bytes {
         let mut builder = FlatBufferBuilder::new();
         let block_metas: Vec<_> = (0..self.len())
@@ -107,21 +110,10 @@ impl SsTableIndexOwned {
         Bytes::copy_from_slice(builder.finished_data())
     }
 
-    /// Returns a clone. The arrays have exact sizes, so they need no copy.
-    pub(crate) fn clamp_allocated_size(&self) -> Self {
-        self.clone()
-    }
-
-    /// Returns whether `self` and `other` share the same arrays.
-    #[cfg(test)]
-    pub(crate) fn shares_arrays_with(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner)
-    }
-
     /// Returns the memory that the index uses, in bytes.
     pub(crate) fn size(&self) -> usize {
         let index_arrays = &self.inner;
-        size_of::<IndexArrays>()
+        size_of::<DecodedIndex>()
             + index_arrays.block_offsets.len() * size_of::<u64>()
             + index_arrays
                 .encoded_lens
@@ -182,7 +174,7 @@ impl RangePartitionedKeySpace for SsTableIndexOwned {
         // Read the key at `first_equal` only if it can equal `key`: when the
         // block is a candidate, or is the first block of the next leaf, which
         // this search did not count. Any other block after the candidates has
-        // a larger prefix value, so its index key is above `key`.
+        // a larger head, so its index key is above `key`.
         let may_equal = first_equal < candidates.end || first_equal % NUM_ENTRIES_PER_NODE == 0;
         let mut end = first_equal;
         while may_equal && end < self.len() && index_arrays.key(end) == key {
@@ -193,26 +185,32 @@ impl RangePartitionedKeySpace for SsTableIndexOwned {
     }
 }
 
-/// The flat arrays of an index, with one array for each field of a block.
-/// Block `i` is at position `i` in every array.
+/// The decoded index.
 ///
-/// The arrays never change after [`SsTableIndexOwned::new`] builds them.
+/// Each field of `BlockMeta` has its own array, and block `i` is at position
+/// `i` in each array. Keys have variable length, so they use two arrays:
+/// `index_keys` holds the bytes, and `key_offsets` holds where each key
+/// starts. `tree` is the search tree over the index keys.
+///
+/// The arrays never change after [`SsTableIndexOwned::new`] builds them. So
+/// they are boxed slices, which have no spare capacity, not `Vec`s.
 #[derive(PartialEq, Eq)]
-struct IndexArrays {
+struct DecodedIndex {
     /// The offset of each block in the SST.
     block_offsets: Box<[u64]>,
     /// The encoded length of each block. `None` when every length is zero.
     encoded_lens: Option<Box<[u32]>>,
     /// The index key of each block, one after the other.
     index_keys: Box<[u8]>,
-    /// The start of each key in `index_keys`, and then the end of the last
-    /// key. Key `i` is `index_keys[key_offsets[i]..key_offsets[i + 1]]`.
+    /// Where each key starts in `index_keys`. Key `i` ends where key `i + 1`
+    /// starts: `index_keys[key_offsets[i]..key_offsets[i + 1]]`. The last key
+    /// has no next key, so one extra entry at the end holds where it ends.
     key_offsets: Box<[u32]>,
-    /// The tree over the prefix values, or `None` for an empty index.
+    /// The tree over the heads, or `None` for an empty index.
     tree: Option<StaticBTree>,
 }
 
-impl IndexArrays {
+impl DecodedIndex {
     /// Returns the candidate blocks for `key`.
     ///
     /// See [`StaticBTree::candidates`] for details.
@@ -232,11 +230,17 @@ impl IndexArrays {
         self.block_offsets.len()
     }
 
-    /// Returns the first block with a non-empty index key: block 1, or block
-    /// 0 if it is the only block. SlateDB always writes an empty index key
-    /// for block 0, and every SST that it can read has one.
+    /// Returns the first block with a non-empty index key.
+    ///
+    /// A data SST has an empty index key for block 0, so this is block 1, or
+    /// block 0 if it is the only block. A WAL SST stores the first sequence
+    /// number of each block as its index key, so this is block 0.
     fn low_block(&self) -> usize {
-        1.min(self.len() - 1)
+        if self.key(0).is_empty() {
+            1.min(self.len() - 1)
+        } else {
+            0
+        }
     }
 }
 
@@ -281,28 +285,31 @@ pub(crate) const NODE_BYTES: usize = 128;
 const NUM_ENTRIES_PER_NODE: usize = NODE_BYTES / size_of::<u64>() - 1;
 
 /// One node of a [`StaticBTree`]: the length of the shared prefix, then up to
-/// `NUM_ENTRIES_PER_NODE` entries, padded with `u64::MAX`.
+/// `NUM_ENTRIES_PER_NODE` heads, padded with `u64::MAX`.
+///
+/// The padding sorts after every real head, so [`Node::count`] can compare
+/// all heads without checking the node length. A key whose head is
+/// `u64::MAX` counts the padding as a tie, and [`Count::clamp`] removes it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(C, align(128))]
 struct Node {
     /// The length of the shared prefix.
     prefix_len: u64,
-    /// The entries. Each entry holds the prefix value of the index key of one
-    /// block. The padding is `u64::MAX`.
-    entries: [u64; NUM_ENTRIES_PER_NODE],
+    /// The head of the index key of each entry. The padding is `u64::MAX`.
+    heads: [u64; NUM_ENTRIES_PER_NODE],
 }
 
 impl Node {
     /// Builds node `node_idx` of `level`.
-    fn build(arrays: &IndexArrays, level: &Level, node_idx: usize) -> Self {
+    fn build(arrays: &DecodedIndex, level: &Level, node_idx: usize) -> Self {
         let prefix_len = level.node_prefix_len(arrays, node_idx);
-        let mut entries = [u64::MAX; NUM_ENTRIES_PER_NODE];
-        for (entry, entry_idx) in entries.iter_mut().zip(level.node_entries(node_idx)) {
-            *entry = head(arrays.key(level.block(entry_idx)), prefix_len);
+        let mut heads = [u64::MAX; NUM_ENTRIES_PER_NODE];
+        for (slot, entry_idx) in heads.iter_mut().zip(level.node_entries(node_idx)) {
+            *slot = head(arrays.key(level.block(entry_idx)), prefix_len);
         }
         Node {
             prefix_len: prefix_len as u64,
-            entries,
+            heads,
         }
     }
 
@@ -310,15 +317,15 @@ impl Node {
         self.prefix_len as usize
     }
 
-    /// Counts the entries of the node against the prefix value of `key`. The
+    /// Counts the heads of the node against the head of `key`. The
     /// count includes the padding.
     #[inline]
     fn count(&self, key: &[u8]) -> Count {
         let target = head(key, self.prefix_len());
         let (mut lt, mut le) = (0, 0);
-        for &entry in &self.entries {
-            lt += usize::from(entry < target);
-            le += usize::from(entry <= target);
+        for &h in &self.heads {
+            lt += usize::from(h < target);
+            le += usize::from(h <= target);
         }
         Count::new(lt, le)
     }
@@ -329,7 +336,7 @@ const _: () = assert!(size_of::<Node>() == NODE_BYTES && align_of::<Node>() == N
 /// One level of a [`StaticBTree`].
 ///
 /// An entry is one slot in one of the nodes on the level, and holds one
-/// prefix value. On level 0 it stands for a block, and on a higher level it
+/// head. On level 0 it stands for a block, and on a higher level it
 /// stands for a node of the level below.
 #[derive(PartialEq, Eq)]
 struct Level {
@@ -344,7 +351,7 @@ struct Level {
 impl Level {
     /// Builds a level of `num_entries` entries, with `stride` blocks for each
     /// entry.
-    fn build(arrays: &IndexArrays, stride: usize, num_entries: usize) -> Self {
+    fn build(arrays: &DecodedIndex, stride: usize, num_entries: usize) -> Self {
         let mut level = Self {
             nodes: Box::default(),
             num_entries,
@@ -376,9 +383,9 @@ impl Level {
     /// The lower boundary key is the first key of the node, and the upper
     /// boundary key is the first key of the next node on the level. The first
     /// and last node of a level use the bounds of the descent instead (see
-    /// [`StaticBTree::candidates`]): the key of [`IndexArrays::low_block`],
+    /// [`StaticBTree::candidates`]): the key of [`DecodedIndex::low_block`],
     /// and the last index key.
-    fn node_prefix_len(&self, arrays: &IndexArrays, node_idx: usize) -> usize {
+    fn node_prefix_len(&self, arrays: &DecodedIndex, node_idx: usize) -> usize {
         let entries = self.node_entries(node_idx);
         let lower = if node_idx == 0 {
             arrays.low_block()
@@ -394,16 +401,23 @@ impl Level {
     }
 }
 
-/// A static B+ tree over prefix values, with a shared prefix for each node.
+/// A static B+ tree over heads, with a shared prefix for each node.
 ///
-/// It is built one time and never changes. Entry `i` of level `l` stands for
-/// block `i * NUM_ENTRIES_PER_NODE^l`, the first block below it. It holds the
-/// prefix value of the index key of that block, at the shared prefix of its
-/// node.
+/// It is built one time and never changes. Entry `i` of level `l` covers the
+/// blocks that start at block `i * NUM_ENTRIES_PER_NODE^l`. It holds the head
+/// of the index key of that first block, at the shared prefix of its node.
+///
+/// ```text
+/// level 1 (root):  [ b0   b15  b30  ...  b210 ]
+///                    |    |
+///                    |    +----------------+
+///                    |                     |
+/// level 0:         [ b0  b1  ...  b14 ]  [ b15  b16  ...  b29 ]  ...
+/// ```
 ///
 /// The shared prefix of a node is the common prefix of its two boundary keys
 /// (see [`Level::node_prefix_len`]). The keys between the boundary keys all
-/// start with it. So the prefix values of the node use only the bytes after it.
+/// start with it. So the heads of the node use only the bytes after it.
 ///
 /// The search handles a key outside `low_key..=high_key` before the descent.
 /// Every other key is between the boundary keys of each node that it reaches,
@@ -413,7 +427,7 @@ impl Level {
 struct StaticBTree {
     /// The levels of the tree, from the leaves to the root.
     levels: Box<[Level]>,
-    /// A copy of the index key of [`IndexArrays::low_block`].
+    /// A copy of the index key of [`DecodedIndex::low_block`].
     low_key: Box<[u8]>,
     /// A copy of the last index key.
     high_key: Box<[u8]>,
@@ -422,7 +436,7 @@ struct StaticBTree {
 impl StaticBTree {
     /// Builds the tree over the index keys of `arrays`, which must have at
     /// least one block.
-    fn new(arrays: &IndexArrays) -> Self {
+    fn new(arrays: &DecodedIndex) -> Self {
         let n = arrays.len();
         debug_assert!(n > 0);
         let mut levels = Vec::new();
@@ -444,15 +458,15 @@ impl StaticBTree {
         }
     }
 
-    /// Returns the candidate blocks for `key`: the blocks whose prefix value
-    /// equals the prefix value of `key`. Only these blocks need an index key
+    /// Returns the candidate blocks for `key`: the blocks whose head
+    /// equals the head of `key`. Only these blocks need an index key
     /// compare to decide whether they can hold `key`.
     ///
     /// If `inclusive`, every block before the range has an index key at or
     /// below `key`, and every block after it has an index key above `key`.
     /// Otherwise, every block before the range has an index key below `key`,
     /// and every block after it has an index key at or above `key`.
-    fn candidates(&self, key: &[u8], inclusive: bool, arrays: &IndexArrays) -> Range<usize> {
+    fn candidates(&self, key: &[u8], inclusive: bool, arrays: &DecodedIndex) -> Range<usize> {
         // Every index key is below a key above `high_key`.
         if key > &*self.high_key {
             return arrays.len()..arrays.len();
@@ -534,7 +548,7 @@ fn head(key: &[u8], skip: usize) -> u64 {
 }
 
 /// Copies a verified `SsTableIndex` into arrays.
-fn decode_index(index: SsTableIndex<'_>) -> Result<IndexArrays, InvalidFlatbuffer> {
+fn decode_index(index: SsTableIndex<'_>) -> Result<DecodedIndex, InvalidFlatbuffer> {
     let block_meta = index.block_meta();
     let n = block_meta.len();
     let key_bytes: usize = block_meta.iter().map(|meta| meta.first_key().len()).sum();
@@ -558,7 +572,7 @@ fn decode_index(index: SsTableIndex<'_>) -> Result<IndexArrays, InvalidFlatbuffe
     } else {
         Some(encoded_lens.into_boxed_slice())
     };
-    let mut arrays = IndexArrays {
+    let mut arrays = DecodedIndex {
         block_offsets: block_offsets.into_boxed_slice(),
         encoded_lens,
         index_keys: index_keys.into_boxed_slice(),
@@ -624,6 +638,15 @@ mod tests {
         sorted_keys_from(0u8..4, 1..200)
     }
 
+    /// Like [`sorted_keys`], but with a non-empty first index key, as in the
+    /// index of a WAL SST.
+    fn sorted_keys_with_non_empty_first() -> impl Strategy<Value = Vec<Vec<u8>>> {
+        sorted_keys().prop_filter_map("needs a non-empty first key", |mut keys| {
+            keys.remove(0);
+            (!keys.is_empty() && !keys[0].is_empty()).then_some(keys)
+        })
+    }
+
     /// Like [`sorted_keys`], with suffix bytes from `bytes` and `count` keys.
     fn sorted_keys_from(
         bytes: impl Strategy<Value = u8>,
@@ -672,11 +695,11 @@ mod tests {
     fn should_count_node_entries() {
         let mut node = Node {
             prefix_len: 3,
-            entries: [u64::MAX; NUM_ENTRIES_PER_NODE],
+            heads: [u64::MAX; NUM_ENTRIES_PER_NODE],
         };
-        node.entries[..4].copy_from_slice(&[0, 5, 5, 9]);
+        node.heads[..4].copy_from_slice(&[0, 5, 5, 9]);
         assert_eq!(node.prefix_len(), 3);
-        // A key whose prefix value is `value`: 3 prefix bytes, then `value`.
+        // A key whose head is `value`: 3 prefix bytes, then `value`.
         let key = |value: u64| [&b"pre"[..], &value.to_be_bytes()].concat();
         assert_eq!(node.count(&key(0)), Count::new(0, 1));
         assert_eq!(node.count(&key(5)), Count::new(1, 3));
@@ -821,10 +844,10 @@ mod tests {
         let upper = &keys[2 * NUM_ENTRIES_PER_NODE];
         let prefix_len = common_prefix_len(lower, upper);
         assert_eq!(leaf.prefix_len(), prefix_len);
-        assert_eq!(leaf.entries[0], head(lower, prefix_len));
+        assert_eq!(leaf.heads[0], head(lower, prefix_len));
         // The first leaf starts with the empty key, so its lower boundary key
         // is key 1.
-        assert_eq!(tree.levels[0].nodes[0].entries[0], 0);
+        assert_eq!(tree.levels[0].nodes[0].heads[0], 0);
         let first_len = common_prefix_len(&keys[1], &keys[NUM_ENTRIES_PER_NODE]);
         assert_eq!(tree.levels[0].nodes[0].prefix_len(), first_len);
         // The last node of each level uses the last index key as its upper
@@ -833,18 +856,27 @@ mod tests {
         assert_eq!(root.prefix_len(), common_prefix_len(&keys[1], &keys[301]));
         assert_eq!(&*tree.low_key, keys[1].as_slice());
         assert_eq!(&*tree.high_key, keys[301].as_slice());
-        // Each upper entry holds the prefix value of the index key of a child,
+        // Each upper entry holds the head of the index key of a child,
         // at the prefix of its node.
         let upper_node = &tree.levels[1].nodes[0];
         assert_eq!(
-            upper_node.entries[1],
+            upper_node.heads[1],
             head(&keys[NUM_ENTRIES_PER_NODE], upper_node.prefix_len())
         );
         // 302 is not a multiple of the node size, so the last leaf has padding.
         assert_eq!(
-            tree.levels[0].nodes[nodes[0] - 1].entries[NUM_ENTRIES_PER_NODE - 1],
+            tree.levels[0].nodes[nodes[0] - 1].heads[NUM_ENTRIES_PER_NODE - 1],
             u64::MAX
         );
+    }
+
+    #[test]
+    fn should_search_with_non_empty_first_key() {
+        // Block 0 does not share the prefix of blocks 1 and 2 (`0x01`). If the
+        // tree started at block 1, the head of block 0 would be `0xFF` and
+        // sort after the other heads.
+        let keys = vec![vec![0x00, 0xFF], vec![0x01, 0x00], vec![0x01, 0x10]];
+        check_search(&keys, vec![vec![0x00], vec![0x01, 0x05], vec![0x02]]).unwrap();
     }
 
     proptest! {
@@ -869,13 +901,21 @@ mod tests {
             check_search(&keys, targets)?;
         }
 
+        #[test]
+        fn should_search_non_empty_first_key_like_binary_search(
+            keys in sorted_keys_with_non_empty_first(),
+            targets in vec(vec(any::<u8>(), 0..16), 1..20),
+        ) {
+            check_search(&keys, targets)?;
+        }
+
     }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(16))]
 
         /// Larger indexes have several tree levels. Bytes `0xFE` and `0xFF`
-        /// make prefix values near `u64::MAX`, the value that pads the nodes.
+        /// make heads near `u64::MAX`, the value that pads the nodes.
         #[test]
         fn should_search_large_index_like_binary_search(
             keys in sorted_keys_from(

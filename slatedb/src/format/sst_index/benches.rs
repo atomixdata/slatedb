@@ -19,8 +19,8 @@ pub enum KeyShape {
     Decimal,
     /// A 4-byte prefix and 8 random bytes, as with hashed keys.
     Hash,
-    /// A 4-byte prefix and a big-endian sequence number. The prefix values are
-    /// evenly spaced.
+    /// A 4-byte prefix and a big-endian sequence number. The heads are evenly
+    /// spaced.
     Sequential,
 }
 

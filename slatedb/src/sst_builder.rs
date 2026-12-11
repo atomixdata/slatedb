@@ -481,8 +481,9 @@ mod tests {
     use crate::bytes_range::BytesRange;
     use crate::db_state::{SsTableId, SsTableView};
     use crate::filter_policy::{BloomFilterPolicy, FilterQuery};
-    use crate::flatbuffer_types::{SsTableIndex, SsTableIndexArgs, SsTableIndexOwned};
+    use crate::flatbuffer_types::{SsTableIndex, SsTableIndexArgs};
     use crate::format::block::Block;
+    use crate::format::sst_index::SsTableIndexOwned;
     use crate::prefix_extractor::PrefixExtractor;
     use crate::read_trace::ReadTrace;
     use crate::sst_iter::{SstIterator, SstIteratorOptions};

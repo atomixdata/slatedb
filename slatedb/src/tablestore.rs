@@ -27,9 +27,9 @@ use crate::db_cache::{CacheLoader, CachedEntry, CachedKey, DbCache, EncodedCache
 use crate::db_state::{SsTableHandle, SsTableId, SstType};
 use crate::error::SlateDBError;
 use crate::filter_policy::NamedFilter;
-use crate::flatbuffer_types::SsTableIndexOwned;
 use crate::format::block::Block;
 use crate::format::sst::{EncodedSsTable, EncodedSsTableBlock, SsTableFormat};
+use crate::format::sst_index::SsTableIndexOwned;
 use crate::iter::IterationOrder;
 use crate::object_store_tag::ObjectStoreCallTag;
 pub(crate) use crate::object_store_tag::TableStoreKind;
@@ -1322,11 +1322,10 @@ mod tests {
     use crate::db_cache::{CachedKey, DbCache, DbCacheWrapper};
     use crate::db_state::{SsTableHandle, SsTableInfo};
     use crate::error;
-    use crate::flatbuffer_types::{
-        BlockMeta, BlockMetaArgs, SsTableIndex, SsTableIndexArgs, SsTableIndexOwned,
-    };
+    use crate::flatbuffer_types::{BlockMeta, BlockMetaArgs, SsTableIndex, SsTableIndexArgs};
     use crate::format::block::Block;
     use crate::format::sst::{SsTableFormat, SST_FORMAT_VERSION_LATEST};
+    use crate::format::sst_index::SsTableIndexOwned;
     use crate::iter::IterationOrder;
     use crate::manifest::SsTableView;
     use crate::retrying_object_store::RetryingObjectStore;

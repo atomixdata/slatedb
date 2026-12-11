@@ -9,7 +9,7 @@ use crate::bytes_range::BytesRange;
 use crate::db_cache::CacheTarget;
 use crate::db_state::{SsTableHandle, SsTableId, SsTableView};
 use crate::error::SlateDBError;
-use crate::flatbuffer_types::SsTableIndexOwned;
+use crate::format::sst_index::SsTableIndexOwned;
 use crate::manifest::ManifestCore;
 use crate::partitioned_keyspace::partitions_covering_range;
 use crate::read_trace::ReadTrace;

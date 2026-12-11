@@ -75,8 +75,6 @@ pub(crate) fn verifier_options() -> VerifierOptions {
     }
 }
 
-pub(crate) use crate::format::sst_index::SsTableIndexOwned;
-
 #[derive(Clone)]
 pub(crate) struct FlatBufferSsTableInfoCodec {}
 
@@ -1515,26 +1513,13 @@ impl From<FbCompactionStatus> for CompactionStatus {
 }
 
 #[cfg(test)]
-pub(crate) mod test_utils {
-    use crate::flatbuffer_types::SsTableIndexOwned;
-
-    pub(crate) fn assert_index_clamped(index1: &SsTableIndexOwned, index2: &SsTableIndexOwned) {
-        // The decoded arrays have exact sizes and never refer to the read
-        // buffer, so a clamped index shares them and does not copy them.
-        assert!(index1.shares_arrays_with(index2));
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use crate::bytes_range::BytesRange;
     use crate::compactor_state::{
         Compaction, CompactionContext, CompactionSpec, CompactionStatus, Compactions, SourceId,
     };
     use crate::db_state::{SortedRun, SsTableHandle, SsTableId, SsTableInfo, SsTableView, SstType};
-    use crate::flatbuffer_types::{
-        FlatBufferCompactionsCodec, FlatBufferManifestCodec, SsTableIndexOwned,
-    };
+    use crate::flatbuffer_types::{FlatBufferCompactionsCodec, FlatBufferManifestCodec};
     use crate::manifest::{ExternalDb, LsmTreeState, Manifest, ManifestCore, Segment};
     use crate::subcompaction::Subcompaction;
     use crate::{checkpoint, error::SlateDBError};
@@ -1544,7 +1529,6 @@ mod tests {
     use std::sync::Arc;
 
     use crate::compactor_state::CompactionStatus as CompactorCompactionStatus;
-    use crate::flatbuffer_types::test_utils::assert_index_clamped;
     use crate::format::sst::{SsTableFormat, SST_FORMAT_VERSION_LATEST};
     use crate::test_utils::build_test_sst;
     use bytes::{BufMut, Bytes, BytesMut};
@@ -1738,21 +1722,6 @@ mod tests {
 
         // then:
         assert_eq!(sst.info.sst_type, SstType::Compacted);
-    }
-
-    #[tokio::test]
-    async fn test_should_clamp_index_alloc() {
-        let format = SsTableFormat::default();
-        let sst = build_test_sst(&format, 3).await;
-        let data = sst.remaining_as_bytes();
-        let start_off = sst.info.index_offset as usize;
-        let end_off = sst.info.index_offset as usize + sst.info.index_len as usize;
-        let index_bytes = data.slice(start_off..end_off);
-        let index = SsTableIndexOwned::new(index_bytes).unwrap();
-
-        let clamped = index.clamp_allocated_size();
-
-        assert_index_clamped(&clamped, &index);
     }
 
     #[test]
