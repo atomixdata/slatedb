@@ -42,9 +42,9 @@ pub struct SsTableHandle {
 /// the slot, usually from the meta cache. Later gets and scans skip the meta cache. A flush, the
 /// compactor and cache warming read through the `TableStore` and fill no slot.
 ///
-/// A manifest update does not carry the slots to its new handles. A manifest from the compactor
-/// brings new handles for the sorted runs, so after a compaction the first read of each of their
-/// SSTs reads the meta cache again.
+/// The writer decodes the manifest again on each poll, and a decoded handle has an empty slot. The
+/// merge keeps each sorted run that the compactor did not change, with its slots. A run that a
+/// compaction wrote has new handles, so the first read of each of its SSTs reads the meta cache.
 pub(crate) mod pinning {
     use std::sync::{Arc, OnceLock};
 
@@ -1279,6 +1279,69 @@ mod tests {
         assert_eq!(merged.segments.len(), 1);
         let l0_ids: Vec<_> = merged.segments[0].tree.l0.iter().map(|v| v.id).collect();
         assert_eq!(l0_ids, vec![v2.id]);
+    }
+
+    #[test]
+    fn test_merge_keeps_pins_of_unchanged_sorted_runs() {
+        use crate::flatbuffer_types::FlatBufferManifestCodec;
+        use slatedb_txn_obj::ObjectCodec;
+
+        let run = |id: u32, key: &[u8]| {
+            SortedRun::new(id, [create_compacted_sst_view_with_size(key, key, 100)])
+        };
+        let pinned = |run: &SortedRun| run.sst_views()[0].sst.pinned.filters.get().is_some();
+
+        // given: a writer with two sorted runs in the tree and one in a segment, all pinned.
+        let mut db_state = DbState::new(new_dirty_manifest());
+        db_state.modify(|modifier| {
+            let core = &mut modifier.state.manifest.value.core;
+            Arc::make_mut(&mut core.tree).compacted = vec![run(2, b"b"), run(1, b"a")];
+            core.segment_extractor_name = Some("hour".to_string());
+            core.segments = vec![Segment {
+                prefix: Bytes::from_static(b"hour=12/"),
+                tree: Arc::new(LsmTreeState {
+                    compacted: vec![run(3, b"hour=12/a")],
+                    ..LsmTreeState::default()
+                }),
+            }];
+        });
+        let core = db_state.state.core();
+        for run in core
+            .tree
+            .compacted
+            .iter()
+            .chain(&core.segments[0].tree.compacted)
+        {
+            run.sst_views()[0]
+                .sst
+                .pinned
+                .filters
+                .set(Arc::from([]))
+                .unwrap();
+        }
+
+        // A poll decodes the manifest, so each of its handles has an empty slot. The compactor
+        // rewrote run 2 and left runs 1 and 3 as they were.
+        let codec = FlatBufferManifestCodec {};
+        let mut remote = new_dirty_manifest();
+        remote.value = codec
+            .decode(&codec.encode(&db_state.state.manifest.value))
+            .unwrap();
+        Arc::make_mut(&mut remote.value.core.tree).compacted[0] = run(2, b"c");
+
+        // when:
+        db_state.merge_remote_manifest(remote);
+
+        // then: runs 1 and 3 keep their pins, and run 2 has the new SST with an empty slot.
+        let core = db_state.state.core();
+        let tree = &core.tree.compacted;
+        assert_eq!(
+            tree[0].sst_views()[0].sst.info.first_entry.as_deref(),
+            Some(b"c".as_slice())
+        );
+        assert!(!pinned(&tree[0]));
+        assert!(pinned(&tree[1]));
+        assert!(pinned(&core.segments[0].tree.compacted[0]));
     }
 
     #[test]
