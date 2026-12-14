@@ -71,6 +71,8 @@ pub(crate) struct Reader {
     pub(crate) mono_clock: Arc<MonotonicClock>,
     pub(crate) oracle: Arc<dyn Oracle>,
     pub(crate) read_merge_operator: Option<MergeOperatorType>,
+    /// See [`crate::config::Settings::pin_sst_metadata`].
+    pub(crate) pin_sst_metadata: bool,
 }
 
 impl Reader {
@@ -80,6 +82,7 @@ impl Reader {
         mono_clock: Arc<MonotonicClock>,
         oracle: Arc<dyn Oracle>,
         merge_operator: Option<MergeOperatorType>,
+        pin_sst_metadata: bool,
     ) -> Self {
         let read_merge_operator = merge_operator.map(|merge_operator| {
             instrument_merge_operator(
@@ -94,6 +97,7 @@ impl Reader {
             mono_clock,
             oracle,
             read_merge_operator,
+            pin_sst_metadata,
         }
     }
 
@@ -264,6 +268,7 @@ impl Reader {
 
         let sst_iter_options = SstIteratorOptions {
             cache_blocks: options.cache_blocks,
+            pin_metadata: self.pin_sst_metadata,
             eager_spawn: true,
             filter_context: options.filter_context.clone(),
             ..SstIteratorOptions::default()
@@ -350,6 +355,7 @@ impl Reader {
             target_bytes_to_fetch: options.read_ahead_bytes,
             cache_blocks: options.cache_blocks,
             cache_metadata: true,
+            pin_metadata: self.pin_sst_metadata,
             eager_spawn: true,
             order: options.order,
             prefix: ctx.prefix,
@@ -443,6 +449,7 @@ impl Reader {
             target_bytes_to_fetch: options.read_ahead_bytes,
             cache_blocks: options.cache_blocks,
             cache_metadata: true,
+            pin_metadata: self.pin_sst_metadata,
             // Recency scans are designed for early-stop. Eager spawning would
             // fetch blocks for sources the caller may never reach, defeating
             // the early-stop savings. Today it only acts in `init`, which the
@@ -1376,6 +1383,7 @@ mod tests {
             mono_clock,
             oracle,
             merge_operator,
+            false,
         );
 
         // Call the actual get_key_value_with_options method
@@ -1806,6 +1814,7 @@ mod tests {
             mono_clock,
             oracle,
             merge_operator,
+            false,
         );
 
         // Create range
@@ -1890,6 +1899,7 @@ mod tests {
             mono_clock,
             oracle,
             merge_operator,
+            false,
         )
     }
 

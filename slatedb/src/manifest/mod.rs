@@ -59,9 +59,14 @@ impl LsmTreeState {
     /// Writer-side merge: combine the compactor's view of this tree
     /// (`compactor`) into the writer's view (`self`). The writer keeps its L0
     /// (trimmed at the compactor's `last_compacted_l0_*` markers) and adopts
-    /// the compactor's compacted runs and markers.
+    /// the compactor's compacted runs and markers. A compacted run that equals
+    /// one of the writer's runs stays the writer's run, so the filters and
+    /// indexes pinned on its handles stay too.
     pub(crate) fn merge_from_compactor(&self, compactor: &Self) -> Self {
-        Self::merge_writer_and_compactor(self, compactor)
+        Self {
+            compacted: reuse_equal_runs(&self.compacted, &compactor.compacted),
+            ..Self::merge_writer_and_compactor(self, compactor)
+        }
     }
 
     /// True iff this tree has no L0 SSTs and no compacted runs. The watermark
@@ -135,6 +140,23 @@ impl LsmTreeState {
             compacted: compactor.compacted.clone(),
         }
     }
+}
+
+/// Returns the compactor's runs, but takes each run that equals a writer run
+/// from the writer. A manifest poll decodes every run again, and a decoded
+/// handle has an empty pin slot. Without this, each poll would drop the pins
+/// of every sorted run, even when no compaction ran.
+fn reuse_equal_runs(writer: &[SortedRun], compactor: &[SortedRun]) -> Vec<SortedRun> {
+    compactor
+        .iter()
+        .map(|run| {
+            writer
+                .iter()
+                .find(|writer_run| *writer_run == run)
+                .unwrap_or(run)
+                .clone()
+        })
+        .collect()
 }
 
 /// Configuration controlling how a clone projection narrows a source manifest.
@@ -309,10 +331,7 @@ pub(crate) fn merge_segments_from_compactor(
                 c.prefix.clone(),
                 LsmTreeState::merge_writer_and_compactor(&empty, &c.tree),
             ),
-            MergeStep::Both(w, c) => (
-                w.prefix.clone(),
-                LsmTreeState::merge_writer_and_compactor(&w.tree, &c.tree),
-            ),
+            MergeStep::Both(w, c) => (w.prefix.clone(), w.tree.merge_from_compactor(&c.tree)),
         };
         // Writer is the sole pruner: drop any tree with no L0 and no SR.
         // The watermark signal, if any, has already been applied by the

@@ -384,6 +384,7 @@ impl TokioCompactionExecutorInner {
             target_bytes_to_fetch: self.options.bytes_to_fetch,
             cache_blocks: false, // don't clobber the cache
             cache_metadata: false,
+            pin_metadata: false,
             eager_spawn: true,
             order: IterationOrder::Ascending,
             prefix: None,

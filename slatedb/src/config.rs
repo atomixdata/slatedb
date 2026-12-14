@@ -881,6 +881,14 @@ pub struct Settings {
     #[serde(default)]
     pub memtable_prune_overwrites: bool,
 
+    /// Pins the filters and the index of each SST on its handle. The first get or scan that
+    /// reads them keeps them in memory. Later gets and scans of that SST do not read the cache.
+    /// Compactions, flushes, and cache warming do not pin. No cache limit counts pinned data.
+    ///
+    /// Default: false
+    #[serde(default)]
+    pub pin_sst_metadata: bool,
+
     /// The block format for SST files. This is only available in tests
     /// to verify backward compatibility between V1 and V2 formats.
     #[cfg(test)]
@@ -916,7 +924,8 @@ impl std::fmt::Debug for Settings {
             .field("garbage_collector_options", &self.garbage_collector_options)
             .field("metric_level", &self.metric_level)
             .field("default_ttl_millis", &self.default_ttl_millis)
-            .field("memtable_prune_overwrites", &self.memtable_prune_overwrites);
+            .field("memtable_prune_overwrites", &self.memtable_prune_overwrites)
+            .field("pin_sst_metadata", &self.pin_sst_metadata);
         data.finish()
     }
 }
@@ -1148,6 +1157,7 @@ impl Default for Settings {
             default_ttl_millis: None,
             object_store_max_retries: None,
             memtable_prune_overwrites: false,
+            pin_sst_metadata: false,
             #[cfg(test)]
             block_format: None,
         }
