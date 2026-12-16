@@ -109,6 +109,9 @@ pub(crate) enum BatchWriterMessage {
 pub(crate) struct WriteBatchRequest {
     pub(crate) batch: WriteBatch,
     pub(crate) options: WriteOptions,
+    /// The batch's sequence number, assigned when it was queued. Writes are
+    /// queued in sequence order.
+    pub(crate) seq: u64,
     pub(crate) done: oneshot::Sender<WriteBatchResult>,
     /// Holds the committing transaction once it is enqueued, ownership
     /// transfers from the caller to the writer. `None` for
@@ -184,13 +187,14 @@ impl WriteBatchEventHandler {
         let WriteBatchRequest {
             batch,
             options,
+            seq,
             done,
             txn: _,
             ticket,
         } = request;
         let result = self
             .db_inner
-            .stage_write_batch(batch, &options, self.wal_writer.as_deref_mut())
+            .stage_write_batch(batch, &options, seq, self.wal_writer.as_deref_mut())
             .await;
         match result {
             Ok(Ok((write, keys))) => {
@@ -282,6 +286,7 @@ impl MessageHandler<BatchWriterMessage> for WriteBatchEventHandler {
             BatchWriterMessage::WriteBatch(WriteBatchRequest {
                 batch,
                 options,
+                seq,
                 done,
                 txn,
                 ticket: _,
@@ -289,7 +294,7 @@ impl MessageHandler<BatchWriterMessage> for WriteBatchEventHandler {
                 let wal_writer = self.wal_writer.as_deref_mut();
                 let result = self
                     .db_inner
-                    .write_batch(batch, &options, txn.as_ref(), wal_writer)
+                    .write_batch(batch, &options, seq, txn.as_ref(), wal_writer)
                     .await;
                 match result {
                     Ok(write_result) => {
@@ -428,6 +433,7 @@ impl DbInner {
         &'a self,
         batch: WriteBatch,
         options: &WriteOptions,
+        seq: u64,
         txn: Option<&DbTransaction>,
         mut wal_writer: Option<&mut (dyn WalWriter + 'static)>,
     ) -> Result<WriteBatchResult, SlateDBError> {
@@ -438,7 +444,7 @@ impl DbInner {
             touched_segments,
             entries_size,
         } = match self
-            .prepare_write_batch(&batch, options, txn, wal_writer.as_deref_mut())
+            .prepare_write_batch(&batch, options, seq, txn, wal_writer.as_deref_mut())
             .await?
         {
             Ok(prepared) => prepared,
@@ -499,10 +505,11 @@ impl DbInner {
         &self,
         batch: WriteBatch,
         options: &WriteOptions,
+        seq: u64,
         wal_writer: Option<&mut (dyn WalWriter + 'static)>,
     ) -> Result<Result<(PreparedWrite, HashSet<Bytes>), SlateDBError>, SlateDBError> {
         let prepared = match self
-            .prepare_write_batch(&batch, options, None, wal_writer)
+            .prepare_write_batch(&batch, options, seq, None, wal_writer)
             .await?
         {
             Ok(prepared) => prepared,
@@ -623,13 +630,15 @@ impl DbInner {
         Ok(())
     }
 
-    /// Assigns the batch its sequence number, checks it for transaction
-    /// conflicts, converts it to row entries and appends them to the WAL. The
-    /// entries are not yet in the memtable or visible to readers.
+    /// Checks the batch for transaction conflicts, converts it to row entries
+    /// with `commit_seq`, the sequence number it was queued with, and appends
+    /// them to the WAL. The entries are not yet in the memtable or visible to
+    /// readers.
     async fn prepare_write_batch(
         &self,
         batch: &WriteBatch,
         options: &WriteOptions,
+        commit_seq: u64,
         txn: Option<&DbTransaction>,
         wal_writer: Option<&mut (dyn WalWriter + 'static)>,
     ) -> Result<Result<PreparedWrite, SlateDBError>, SlateDBError> {
@@ -639,23 +648,6 @@ impl DbInner {
         #[cfg(dst)]
         // Force the current timestamp for DST operations. See #719 for details.
         let now = options.now;
-        // If the user supplied a sequence number, validate that it's strictly greater
-        // than the current max and advance the oracle. No CAS loop is needed here because
-        // write_batch is always called from a single-writer event loop.
-        let commit_seq = if options.seqnum > 0 {
-            let current = self.oracle.last_seq();
-            if options.seqnum <= current {
-                return Ok(Err(SlateDBError::InvalidSequenceNumber {
-                    provided: options.seqnum,
-                    current,
-                }));
-            }
-            self.oracle.advance_last_seq(options.seqnum);
-            options.seqnum
-        } else {
-            self.oracle.next_seq()
-        };
-
         // Check for transaction conflicts before proceeding with the write batch
         // if this batch is part of a transaction.
         if let Some(txn) = txn {
@@ -1017,9 +1009,11 @@ mod tests {
         }
     }
 
-    /// Build a transaction-less `WriteBatchMessage` and its result receiver,
-    /// keeping the `txn: None` and channel boilerplate out of individual tests.
+    /// Build a transaction-less `WriteBatchMessage` with `db`'s next sequence
+    /// number and its result receiver, keeping the `txn: None` and channel
+    /// boilerplate out of individual tests.
     fn test_message(
+        db: &Db,
         batch: WriteBatch,
         options: WriteOptions,
     ) -> (BatchWriterMessage, oneshot::Receiver<WriteBatchResult>) {
@@ -1028,6 +1022,7 @@ mod tests {
             BatchWriterMessage::WriteBatch(WriteBatchRequest {
                 batch,
                 options,
+                seq: db.inner.oracle.next_seq(),
                 done,
                 txn: None,
                 ticket: None,
@@ -1050,7 +1045,7 @@ mod tests {
 
         let mut batch = WriteBatch::new();
         batch.put(b"key", b"value");
-        let (msg, done_rx) = test_message(batch, WriteOptions::default());
+        let (msg, done_rx) = test_message(&db, batch, WriteOptions::default());
 
         let handler_error = handler.handle(msg).await.unwrap_err();
         assert!(matches!(handler_error, SlateDBError::Fenced));
@@ -1216,30 +1211,26 @@ mod tests {
         let db = Db::open("/tmp/test_user_defined_seqnum", object_store)
             .await
             .unwrap();
-        let wal_writer = Box::new(FakeWalWriter::new(0));
-        let mut handler = WriteBatchEventHandler::new(db.inner.clone(), Some(wal_writer), 1);
-
         // Write with a user-defined seqnum
         let mut batch = WriteBatch::new();
         batch.put(b"key1", b"value1");
-        let (msg, done_rx) = test_message(
-            batch,
-            WriteOptions {
-                #[cfg(dst)]
-                now: 0,
-                seqnum: 42,
-            },
-        );
-        handler.handle(msg).await.unwrap();
-        let write_handle = done_rx.await.unwrap().unwrap();
+        let write_handle = db
+            .write_with_options(
+                batch,
+                &WriteOptions {
+                    #[cfg(dst)]
+                    now: 0,
+                    seqnum: 42,
+                },
+            )
+            .await
+            .unwrap();
         assert_eq!(write_handle.seqnum(), 42);
 
         // Write without a seqnum and verify auto-assigned is > 42
         let mut batch = WriteBatch::new();
         batch.put(b"key2", b"value2");
-        let (msg, done_rx) = test_message(batch, WriteOptions::default());
-        handler.handle(msg).await.unwrap();
-        let write_handle = done_rx.await.unwrap().unwrap();
+        let write_handle = db.write(batch).await.unwrap();
         assert!(write_handle.seqnum() > 42);
     }
 
@@ -1252,31 +1243,26 @@ mod tests {
         )
         .await
         .unwrap();
-        let wal_writer = Box::new(FakeWalWriter::new(0));
-
-        let mut handler = WriteBatchEventHandler::new(db.inner.clone(), Some(wal_writer), 1);
-
         // First, do a normal write to advance the oracle
         let mut batch = WriteBatch::new();
         batch.put(b"key1", b"value1");
-        let (msg, done_rx) = test_message(batch, WriteOptions::default());
-        handler.handle(msg).await.unwrap();
-        let write_handle = done_rx.await.unwrap().unwrap();
-        let first_seq = write_handle.seqnum();
+        let first_seq = db.write(batch).await.unwrap().seqnum();
 
         // Try to write with a seqnum <= the current max
         let mut batch = WriteBatch::new();
         batch.put(b"key2", b"value2");
-        let (msg, done_rx) = test_message(
-            batch,
-            WriteOptions {
-                #[cfg(dst)]
-                now: 0,
-                seqnum: 1,
-            },
-        );
-        handler.handle(msg).await.unwrap();
-        let result = done_rx.await.unwrap();
+        let result = db
+            .inner
+            .write_with_options(
+                batch,
+                &WriteOptions {
+                    #[cfg(dst)]
+                    now: 0,
+                    seqnum: 1,
+                },
+                None,
+            )
+            .await;
         assert!(matches!(
             result,
             Err(SlateDBError::InvalidSequenceNumber {
@@ -1589,6 +1575,7 @@ mod tests {
     /// even writes insert their own entries; odd writes' callers are gone, so
     /// the writer inserts them.
     fn caller_insert_messages(
+        db: &Db,
         writes: &[&[&[u8]]],
     ) -> (
         Vec<BatchWriterMessage>,
@@ -1603,7 +1590,7 @@ mod tests {
             for key in *keys {
                 batch.put(key, format!("value{i}").as_bytes());
             }
-            let (mut message, done_rx) = test_message(batch, WriteOptions::default());
+            let (mut message, done_rx) = test_message(db, batch, WriteOptions::default());
             let BatchWriterMessage::WriteBatch(request) = &mut message else {
                 unreachable!("test_message builds writes");
             };
@@ -1641,7 +1628,7 @@ mod tests {
             .map(|pair| pair.iter().map(Vec::as_slice).collect())
             .collect();
         let writes: Vec<&[&[u8]]> = writes.iter().map(Vec::as_slice).collect();
-        let (messages, receivers, callers) = caller_insert_messages(&writes);
+        let (messages, receivers, callers) = caller_insert_messages(&db, &writes);
 
         handler.handle_batch(messages).await.unwrap();
         for caller in callers {
@@ -1672,7 +1659,7 @@ mod tests {
 
         // Distinct keys: callers insert, and each insert prunes nothing.
         let (messages, receivers, callers) =
-            caller_insert_messages(&[&[b"a"], &[b"b"], &[b"c"], &[b"d"]]);
+            caller_insert_messages(&db, &[&[b"a"], &[b"b"], &[b"c"], &[b"d"]]);
         handler.handle_batch(messages).await.unwrap();
         for caller in callers {
             caller.await.unwrap();
@@ -1685,7 +1672,7 @@ mod tests {
         // A key in several writes of one group: the writer inserts them in
         // order, so each version prunes the one before it.
         let (messages, receivers, callers) =
-            caller_insert_messages(&[&[b"a"], &[b"x"], &[b"a"], &[b"a", b"y"]]);
+            caller_insert_messages(&db, &[&[b"a"], &[b"x"], &[b"a"], &[b"a", b"y"]]);
         handler.handle_batch(messages).await.unwrap();
         for caller in callers {
             caller.await.unwrap();

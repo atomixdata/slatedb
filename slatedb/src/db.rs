@@ -43,7 +43,9 @@ use parking_lot::RwLock;
 use std::time::Duration;
 
 use crate::batch::WriteBatch;
-use crate::batch_write::{BatchWriterMessage, WriteBatchRequest, WRITE_BATCH_TASK_NAME};
+use crate::batch_write::{
+    BatchWriterMessage, WriteBatchRequest, WriteBatchResult, WRITE_BATCH_TASK_NAME,
+};
 use crate::bytes_range::{ByteRangeBounds, BytesRange};
 use crate::clock::MonotonicClock;
 use crate::config::{
@@ -59,6 +61,7 @@ use crate::error::SlateDBError;
 use crate::manifest::{Manifest, VersionedManifest};
 use crate::mem_table::KVTableMetadata;
 use crate::memtable_flusher::{FlushResult, FlushTarget, MemtableFlusher};
+use crate::memtable_insert::InsertTicket;
 use crate::merge_operator::{instrument_merge_operator, MergeOperatorType};
 use crate::oracle::{DbOracle, Oracle};
 use crate::prefix_extractor::PrefixExtractor;
@@ -82,12 +85,58 @@ pub use builder::DbReaderBuilder;
 
 pub(crate) mod builder;
 
+/// A write in the writer's queue, with its sequence number. See
+/// [`DbInner::enqueue_write`].
+pub(crate) struct QueuedWrite {
+    seq: u64,
+    ticket_rx: Option<tokio::sync::oneshot::Receiver<InsertTicket>>,
+    rx: tokio::sync::oneshot::Receiver<WriteBatchResult>,
+}
+
+impl QueuedWrite {
+    /// Waits until the write is in the memtable and visible to readers,
+    /// inserting its entries if the writer hands them back.
+    pub(crate) async fn applied(self) -> Result<WriteHandle, SlateDBError> {
+        // The ticket comes before the result, or is dropped unsent.
+        if let Some(ticket_rx) = self.ticket_rx {
+            if let Ok(ticket) = ticket_rx.await {
+                ticket.insert();
+            }
+        }
+        self.rx.await?
+    }
+}
+
+/// A write that has its sequence number and its place in the write queue,
+/// returned by [`Db::enqueue_write_with_options`]. Every later write is
+/// ordered after it, but readers don't see it until [`Self::applied`]
+/// returns.
+pub struct PendingWrite(QueuedWrite);
+
+impl PendingWrite {
+    /// The write's sequence number.
+    pub fn seqnum(&self) -> u64 {
+        self.0.seq
+    }
+
+    /// Waits until the write is in the memtable and visible to readers, as
+    /// [`Db::write_with_options`] does. Every write with a lower sequence
+    /// number is visible by then too. Dropping the future may leave the
+    /// write unapplied for a while, but the writer still applies it.
+    pub async fn applied(self) -> Result<WriteHandle, crate::Error> {
+        self.0.applied().await.map_err(Into::into)
+    }
+}
+
 pub(crate) struct DbInner {
     pub(crate) state: Arc<RwLock<DbState>>,
     pub(crate) settings: Settings,
     pub(crate) table_store: Arc<TableStore>,
     pub(crate) memtable_flusher: Arc<MemtableFlusher>,
     pub(crate) write_notifier: SafeSender<BatchWriterMessage>,
+    /// Held while a write takes its sequence number and joins the writer's
+    /// queue. See [`DbInner::enqueue_write`].
+    pub(crate) write_queue: parking_lot::Mutex<()>,
     /// Whether callers insert their own grouped writes into the memtable. See
     /// [`Settings::caller_inserts`](crate::config::Settings::caller_inserts).
     pub(crate) caller_inserts: bool,
@@ -187,6 +236,7 @@ impl DbInner {
             table_store,
             wal_observer,
             write_notifier,
+            write_queue: parking_lot::Mutex::new(()),
             caller_inserts,
             db_stats,
             mono_clock,
@@ -279,6 +329,21 @@ impl DbInner {
         options: &WriteOptions,
         txn: Option<DbTransaction>,
     ) -> Result<WriteHandle, SlateDBError> {
+        self.enqueue_write(batch, options, txn)
+            .await?
+            .applied()
+            .await
+    }
+
+    /// Queues a write with its sequence number, after any backpressure. The
+    /// write is ordered after every write queued before it, but it is not in
+    /// the memtable or visible to readers until [`QueuedWrite::applied`].
+    pub(crate) async fn enqueue_write(
+        &self,
+        batch: WriteBatch,
+        options: &WriteOptions,
+        txn: Option<DbTransaction>,
+    ) -> Result<QueuedWrite, SlateDBError> {
         self.db_stats.write_batch_count.increment(1);
         self.db_stats.write_ops.increment(batch.op_count() as u64);
         self.check_closed()?;
@@ -293,24 +358,42 @@ impl DbInner {
         } else {
             (None, None)
         };
-        let batch_msg = BatchWriterMessage::WriteBatch(WriteBatchRequest {
-            batch,
-            options: options.clone(),
-            done: tx,
-            txn,
-            ticket,
-        });
 
         self.maybe_apply_backpressure().await?;
-        self.write_notifier.send(batch_msg)?;
+        // Assigning the sequence number and queueing under one lock keeps the
+        // queue in sequence order, which the WAL and publishing follow.
+        let seq = {
+            let _queue = self.write_queue.lock();
+            let seq = self.assign_seq(options)?;
+            self.write_notifier
+                .send(BatchWriterMessage::WriteBatch(WriteBatchRequest {
+                    batch,
+                    options: options.clone(),
+                    seq,
+                    done: tx,
+                    txn,
+                    ticket,
+                }))?;
+            seq
+        };
+        Ok(QueuedWrite { seq, ticket_rx, rx })
+    }
 
-        // The ticket comes before the result, or is dropped unsent.
-        if let Some(ticket_rx) = ticket_rx {
-            if let Ok(ticket) = ticket_rx.await {
-                ticket.insert();
-            }
+    /// The next sequence number, or the one the options supply, which must be
+    /// above every sequence number assigned so far. Call under `write_queue`.
+    fn assign_seq(&self, options: &WriteOptions) -> Result<u64, SlateDBError> {
+        if options.seqnum == 0 {
+            return Ok(self.oracle.next_seq());
         }
-        rx.await?
+        let current = self.oracle.last_seq();
+        if options.seqnum <= current {
+            return Err(SlateDBError::InvalidSequenceNumber {
+                provided: options.seqnum,
+                current,
+            });
+        }
+        self.oracle.advance_last_seq(options.seqnum);
+        Ok(options.seqnum)
     }
 
     #[inline]
@@ -1741,6 +1824,21 @@ impl Db {
         self.inner
             .write_with_options(batch, options, None)
             .await
+            .map_err(Into::into)
+    }
+
+    /// Queues a batch like [`Self::write_with_options`], but returns once it
+    /// has its sequence number and its place in the write queue, before it
+    /// is in the memtable. Await [`PendingWrite::applied`] for the rest.
+    pub async fn enqueue_write_with_options(
+        &self,
+        batch: WriteBatch,
+        options: &WriteOptions,
+    ) -> Result<PendingWrite, crate::Error> {
+        self.inner
+            .enqueue_write(batch, options, None)
+            .await
+            .map(PendingWrite)
             .map_err(Into::into)
     }
 
@@ -4775,6 +4873,50 @@ mod tests {
         }
 
         kv_store.close().await.unwrap();
+    }
+
+    /// Queued writes get sequence numbers in queue order, before they are
+    /// applied. Once one is applied, it and every earlier write are visible.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_enqueue_write_with_options() {
+        for caller_inserts in [false, true] {
+            let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let db = Db::builder("/tmp/test_enqueue_write_with_options", object_store)
+                .with_settings(Settings {
+                    caller_inserts,
+                    ..test_db_options(0, 1024 * 1024, None)
+                })
+                .build()
+                .await
+                .unwrap();
+            let mut pending = Vec::new();
+            for key in 0..64u32 {
+                let mut batch = WriteBatch::new();
+                batch.put(key.to_be_bytes(), key.to_le_bytes());
+                pending.push(
+                    db.enqueue_write_with_options(batch, &WriteOptions::default())
+                        .await
+                        .unwrap(),
+                );
+            }
+            let seqs: Vec<u64> = pending.iter().map(PendingWrite::seqnum).collect();
+            assert!(seqs.windows(2).all(|pair| pair[0] + 1 == pair[1]));
+
+            // Apply the newest first: the earlier ones are visible with it.
+            let newest = pending.pop().unwrap();
+            assert_eq!(
+                *seqs.last().unwrap(),
+                newest.applied().await.unwrap().seqnum()
+            );
+            for key in 0..64u32 {
+                let value = db.get(key.to_be_bytes()).await.unwrap();
+                assert_eq!(value.as_deref(), Some(&key.to_le_bytes()[..]));
+            }
+            for (write, seq) in pending.into_iter().zip(seqs) {
+                assert_eq!(seq, write.applied().await.unwrap().seqnum());
+            }
+            db.close().await.unwrap();
+        }
     }
 
     /// With `caller_inserts`, the writes of a group insert their own entries,
