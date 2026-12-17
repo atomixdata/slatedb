@@ -5,7 +5,8 @@ use std::future::Future;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use futures::future::{join_all, try_join_all};
+use futures::future::try_join_all;
+use futures::stream::{self, StreamExt};
 use log::warn;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
@@ -13,6 +14,14 @@ use object_store::{ObjectStore, ObjectStoreExt};
 use crate::inner::Inner;
 use crate::layout::LocalFile;
 use crate::ordering::{OpKind, Ticket};
+
+/// How many evictions of one [`MirrorHandle::evict`] call run at once.
+///
+/// One call can evict more than a thousand objects. Each file removal takes a
+/// thread of the blocking pool, and local reads need the same threads. The
+/// removals in one directory wait for each other in the kernel, so more of
+/// them at once would not be faster.
+pub(crate) const EVICTION_CONCURRENCY: usize = 4;
 
 /// Lets a [`MirrorPolicy`](crate::MirrorPolicy) download, evict, and inspect
 /// local copies.
@@ -89,7 +98,8 @@ impl MirrorHandle {
         });
     }
 
-    /// Queues removal of local copies. Never touches the remote store.
+    /// Queues removal of local copies. Never touches the remote store. The
+    /// removals run a few at a time, so that local reads do not wait for them.
     pub fn evict(&self, paths: impl IntoIterator<Item = Path>) {
         let evictions: Vec<(Path, Ticket)> = paths
             .into_iter()
@@ -103,18 +113,19 @@ impl MirrorHandle {
         }
         let inner = Arc::clone(&self.inner);
         self.inner.spawn(async move {
-            join_all(evictions.into_iter().map(|(path, ticket)| {
-                let inner = &inner;
-                async move {
-                    if !ticket.ready().await {
-                        return;
+            stream::iter(evictions)
+                .for_each_concurrent(EVICTION_CONCURRENCY, |(path, ticket)| {
+                    let inner = &inner;
+                    async move {
+                        if !ticket.ready().await {
+                            return;
+                        }
+                        if let Err(err) = inner.remove_local(&path).await {
+                            warn!("mirror eviction failed [path={}, error={}]", path, err);
+                        }
                     }
-                    if let Err(err) = inner.remove_local(&path).await {
-                        warn!("mirror eviction failed [path={}, error={}]", path, err);
-                    }
-                }
-            }))
-            .await;
+                })
+                .await;
         });
     }
 

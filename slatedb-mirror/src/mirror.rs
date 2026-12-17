@@ -694,6 +694,7 @@ mod tests {
     use parking_lot::Mutex;
     use tokio::sync::Semaphore;
 
+    use crate::handle::EVICTION_CONCURRENCY;
     use crate::{
         MirrorError, MirrorHandle, MirrorPolicy, MultipartRoute, ReadRoute, StdVfs, Vfs, VfsEntry,
         VfsLock, VfsWriter, WriteRoute,
@@ -811,7 +812,7 @@ mod tests {
         }
     }
 
-    /// A [`StdVfs`] whose writes can be held.
+    /// A [`StdVfs`] whose writes and removals can be held.
     #[derive(Debug, Default)]
     struct GatedVfs {
         inner: StdVfs,
@@ -819,6 +820,10 @@ mod tests {
         write_gate: Arc<Mutex<Option<Arc<Semaphore>>>>,
         /// Writes that have waited on the gate.
         held_writes: Arc<AtomicUsize>,
+        /// When set, each removal takes a permit first.
+        remove_gate: Mutex<Option<Arc<Semaphore>>>,
+        /// Removals that have waited on the gate.
+        held_removes: AtomicUsize,
     }
 
     #[async_trait]
@@ -860,6 +865,11 @@ mod tests {
         }
 
         async fn remove(&self, path: &StdPath) -> std::io::Result<()> {
+            let gate = self.remove_gate.lock().clone();
+            if let Some(gate) = gate {
+                self.held_removes.fetch_add(1, Ordering::SeqCst);
+                gate.acquire().await.unwrap().forget();
+            }
             self.inner.remove(path).await
         }
 
@@ -1894,6 +1904,48 @@ mod tests {
         eventually(|| fixture.files() == fixture.expected_files(&[])).await;
         // The remote copy is untouched.
         assert!(fixture.store.head(&path).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn should_limit_concurrent_evictions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("mirror");
+        let vfs = Arc::new(GatedVfs::default());
+        let mirror = ObjectStoreMirror::builder(
+            &root,
+            Arc::new(TestStore::default()) as Arc<dyn ObjectStore>,
+            TestPolicy::new(),
+        )
+        .with_remote_scan_interval(None)
+        .with_vfs(Arc::clone(&vfs) as Arc<dyn Vfs>)
+        .build()
+        .await
+        .unwrap();
+        let paths: Vec<_> = (0..3 * EVICTION_CONCURRENCY)
+            .map(|i| Path::from(format!("db/compacted/{i:02}.sst")))
+            .collect();
+        for path in &paths {
+            mirror
+                .put(path, PutPayload::from_static(b"x"))
+                .await
+                .unwrap();
+        }
+        let local = || paths.iter().filter(|path| mirror.handle().contains(path));
+
+        let gate = Arc::new(Semaphore::new(0));
+        *vfs.remove_gate.lock() = Some(Arc::clone(&gate));
+        mirror.handle().evict(paths.clone());
+        eventually(|| vfs.held_removes.load(Ordering::SeqCst) == EVICTION_CONCURRENCY).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            vfs.held_removes.load(Ordering::SeqCst),
+            EVICTION_CONCURRENCY
+        );
+        assert_eq!(local().count(), paths.len() - EVICTION_CONCURRENCY);
+
+        gate.add_permits(Semaphore::MAX_PERMITS);
+        eventually(|| files(&root) == BTreeSet::from(["LOCK".to_string()])).await;
+        assert_eq!(local().count(), 0);
     }
 
     #[tokio::test]
