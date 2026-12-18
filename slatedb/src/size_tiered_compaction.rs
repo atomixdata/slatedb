@@ -14,9 +14,9 @@ use log::warn;
 const DEFAULT_MAX_CONCURRENT_COMPACTIONS: usize = 4;
 
 #[derive(Clone, Copy, Debug)]
-struct CompactionSource {
-    source: SourceId,
-    size: u64,
+pub struct CompactionSource {
+    pub source: SourceId,
+    pub size: u64,
 }
 
 /// Checks a candidate compaction to make sure that it does not conflict
@@ -70,14 +70,14 @@ impl ConflictChecker {
 /// similarly sized runs, the db uses the same include_size_threshold as the compaction scheduler.
 /// It rejects a compaction if there are more than max_compaction_sources that are <= output
 /// size * include_size_threshold.
-struct BackpressureChecker {
+pub struct BackpressureChecker {
     include_size_threshold: f32,
     max_compaction_sources: usize,
     longest_compactable_runs_by_sr: HashMap<u32, VecDeque<CompactionSource>>,
 }
 
 impl BackpressureChecker {
-    fn new(
+    pub fn new(
         include_size_threshold: f32,
         max_compaction_sources: usize,
         srs: &[CompactionSource],
@@ -101,7 +101,7 @@ impl BackpressureChecker {
         }
     }
 
-    fn check_compaction(
+    pub fn check_compaction(
         &self,
         sources: &VecDeque<CompactionSource>,
         next_sr: Option<&CompactionSource>,

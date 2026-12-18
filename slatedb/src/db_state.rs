@@ -310,7 +310,7 @@ impl SsTableView {
         self.sst.estimate_size()
     }
 
-    pub(crate) fn estimate_visible_size(&self) -> u64 {
+    pub fn estimate_visible_size(&self) -> u64 {
         const MIN_ESTIMATED_SIZE_BYTES: f64 = 1.0;
 
         let raw_size = self.sst.estimate_size();
@@ -647,7 +647,7 @@ impl SortedRun {
         self.sst_views.iter().map(|sst| sst.estimate_size()).sum()
     }
 
-    pub(crate) fn estimate_visible_size(&self) -> u64 {
+    pub fn estimate_visible_size(&self) -> u64 {
         self.sst_views
             .iter()
             .map(|sst| sst.estimate_visible_size())
