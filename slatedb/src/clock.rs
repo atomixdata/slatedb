@@ -51,23 +51,40 @@ impl MonotonicClock {
 
     #[cfg_attr(dst, allow(dead_code))]
     pub(crate) async fn now(&self) -> Result<i64, SlateDBError> {
-        let tick = self.delegate.now().timestamp_millis();
-        match self.enforce_monotonic(tick) {
+        match self.read_tick() {
             Err(SlateDBError::InvalidClockTick {
                 last_tick,
-                next_tick: _,
+                next_tick,
             }) => {
-                let sync_millis = cmp::min(10_000, 2 * (last_tick - tick).unsigned_abs());
+                let sync_millis = cmp::min(10_000, 2 * (last_tick - next_tick).unsigned_abs());
                 debug!(
                     "Clock tick {} is lagging behind the last known tick {}. \
                     Sleeping {}ms to potentially resolve skew before returning InvalidClockTick.",
-                    tick, last_tick, sync_millis
+                    next_tick, last_tick, sync_millis
                 );
                 tokio::time::sleep(Duration::from_millis(sync_millis)).await;
-                self.enforce_monotonic(self.delegate.now().timestamp_millis())
+                self.read_tick()
             }
             result => result,
         }
+    }
+
+    /// Reads the clock and records the tick. Callers may run concurrently, so
+    /// the tick is checked against the last tick recorded before the clock was
+    /// read: a caller that read the clock earlier than another caller and
+    /// records its tick later has not seen the clock go backwards.
+    #[cfg_attr(dst, allow(dead_code))]
+    fn read_tick(&self) -> Result<i64, SlateDBError> {
+        let last_tick = self.last_tick.load(Ordering::SeqCst);
+        let tick = self.delegate.now().timestamp_millis();
+        if tick < last_tick {
+            return Err(SlateDBError::InvalidClockTick {
+                last_tick,
+                next_tick: tick,
+            });
+        }
+        self.last_tick.fetch_max(tick, Ordering::SeqCst);
+        Ok(tick)
     }
 
     fn enforce_monotonic(&self, tick: i64) -> Result<i64, SlateDBError> {
@@ -80,5 +97,84 @@ impl MonotonicClock {
         }
 
         Ok(tick)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{DateTime, Utc};
+    use slatedb_common::clock::SystemClockTicker;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{OnceLock, Weak};
+
+    /// A clock that stands still, and where another caller records a later
+    /// tick in `racer` during every read.
+    #[derive(Debug)]
+    struct RacedClock {
+        tick: i64,
+        racer: OnceLock<Weak<MonotonicClock>>,
+    }
+
+    impl SystemClock for RacedClock {
+        fn now(&self) -> DateTime<Utc> {
+            if let Some(racer) = self.racer.get().and_then(Weak::upgrade) {
+                racer.last_tick.fetch_max(self.tick + 1, Ordering::SeqCst);
+            }
+            DateTime::from_timestamp_millis(self.tick).expect("valid timestamp")
+        }
+
+        fn advance<'a>(
+            &'a self,
+            _duration: Duration,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+            Box::pin(async {})
+        }
+
+        fn sleep<'a>(
+            &'a self,
+            duration: Duration,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+            Box::pin(tokio::time::sleep(duration))
+        }
+
+        fn ticker<'a>(&'a self, duration: Duration) -> SystemClockTicker<'a> {
+            SystemClockTicker::new(self, duration)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_now_concurrent_caller_recorded_later_tick() {
+        let delegate = Arc::new(RacedClock {
+            tick: 100,
+            racer: OnceLock::new(),
+        });
+        let clock = Arc::new(MonotonicClock::new(delegate.clone(), 0));
+        delegate
+            .racer
+            .set(Arc::downgrade(&clock))
+            .expect("racer is set once");
+
+        assert_eq!(clock.now().await.unwrap(), 100);
+        assert_eq!(clock.last_tick.load(Ordering::SeqCst), 101);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_now_clock_went_backwards() {
+        let delegate = Arc::new(RacedClock {
+            tick: 5,
+            racer: OnceLock::new(),
+        });
+        let clock = MonotonicClock::new(delegate, 10);
+
+        let err = clock.now().await.unwrap_err();
+        assert!(matches!(
+            err,
+            SlateDBError::InvalidClockTick {
+                last_tick: 10,
+                next_tick: 5,
+            }
+        ));
     }
 }
