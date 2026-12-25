@@ -174,7 +174,7 @@ impl MessageHandler<TrackerMessage> for FlushTracker {
             }
             TrackerMessage::FlushComplete { through_seq } => {
                 self.stats.l0_flush_count.increment(1);
-                self.frontier.retire_through(through_seq);
+                free_retired(self.frontier.retire_through(through_seq));
                 self.reconcile_and_dispatch().await
             }
             TrackerMessage::ManifestRefreshed => {
@@ -549,15 +549,32 @@ impl TrackedImmFrontier {
     }
 
     /// Remove tracked entries through the given sequence (inclusive).
-    fn retire_through(&mut self, through_seq: u64) {
+    /// Returns their memtables.
+    fn retire_through(&mut self, through_seq: u64) -> Vec<Arc<ImmutableMemtable>> {
+        let mut retired = Vec::new();
         while self
             .tracked
             .front()
             .is_some_and(|t| t.last_seq <= through_seq)
         {
-            self.tracked.pop_front().expect("checked above");
+            let tracked = self.tracked.pop_front().expect("checked above");
+            retired.push(tracked.imm_memtable);
         }
+        retired
     }
+}
+
+/// Frees memtables that are flushed. The tracker usually holds the last
+/// reference to them, and freeing a large memtable takes seconds, so this is
+/// done on a blocking thread: the tracker dispatches no upload and records no
+/// finished upload while it is busy. Deterministic simulation runs free them
+/// in place.
+#[allow(clippy::disallowed_methods)]
+fn free_retired(retired: Vec<Arc<ImmutableMemtable>>) {
+    if cfg!(dst) || retired.is_empty() {
+        return;
+    }
+    drop(tokio::task::spawn_blocking(move || drop(retired)));
 }
 
 enum TrackedImmState {
@@ -1792,10 +1809,11 @@ mod tests {
 
     mod frontier_tests {
         use crate::mem_table::{ImmutableMemtable, WritableKVTable};
-        use crate::memtable_flusher::tracker::{TrackedImmFrontier, TrackedImmState};
+        use crate::memtable_flusher::tracker::{free_retired, TrackedImmFrontier, TrackedImmState};
         use crate::memtable_flusher::FlushTarget;
         use crate::types::RowEntry;
         use std::sync::Arc;
+        use std::time::Duration;
 
         fn make_imm(seq: u64) -> Arc<ImmutableMemtable> {
             let table = WritableKVTable::new();
@@ -1867,9 +1885,24 @@ mod tests {
         fn retire_through_removes_entries() {
             let mut frontier = TrackedImmFrontier::new();
             frontier.register([make_imm(1), make_imm(2), make_imm(3)].into_iter());
-            frontier.retire_through(2);
+            let retired = frontier.retire_through(2);
+            assert_eq!(retired.len(), 2);
             assert_eq!(frontier.tracked.len(), 1);
             assert_eq!(frontier.tracked[0].last_seq, 3);
+        }
+
+        #[tokio::test]
+        async fn free_retired_frees_memtables() {
+            let imm = make_imm(1);
+            let weak = Arc::downgrade(&imm);
+            free_retired(vec![imm]);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while weak.strong_count() > 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("memtable was not freed");
         }
 
         #[test]
