@@ -360,11 +360,23 @@ impl DbInner {
         };
 
         self.maybe_apply_backpressure().await?;
+        // With caller inserts, the caller also converts the batch to entries.
+        // The writer orders every write, so this work stays off its task.
+        let mut prepared = if txn.is_none() && self.caller_inserts {
+            Some(self.prepare_entries(&batch, options).await?)
+        } else {
+            None
+        };
         // Assigning the sequence number and queueing under one lock keeps the
         // queue in sequence order, which the WAL and publishing follow.
         let seq = {
             let _queue = self.write_queue.lock();
             let seq = self.assign_seq(options)?;
+            if let Some(prepared) = &mut prepared {
+                for entry in &mut prepared.entries {
+                    entry.seq = seq;
+                }
+            }
             self.write_notifier
                 .send(BatchWriterMessage::WriteBatch(WriteBatchRequest {
                     batch,
@@ -373,6 +385,7 @@ impl DbInner {
                     done: tx,
                     txn,
                     ticket,
+                    prepared,
                 }))?;
             seq
         };

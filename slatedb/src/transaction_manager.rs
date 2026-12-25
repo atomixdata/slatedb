@@ -237,22 +237,29 @@ impl TransactionManager {
     /// detection with concurrent transactions.
     ///
     /// The synthetic committed state is only retained while there is at least one active
-    /// transaction that could still conflict with it.
+    /// transaction that could still conflict with it. `keys` builds the batch's keys, and is
+    /// called only then, so that a write pays for its key set only if a transaction needs it.
     pub(crate) fn track_recent_committed_write_batch(
         &self,
-        keys: &HashSet<Bytes>,
+        keys: impl FnOnce() -> HashSet<Bytes>,
         committed_seq: u64,
     ) {
         // remove the transaction from active_txns, and add it to recent_committed_txns
         let mut inner = self.inner.write();
 
-        inner.track_recent_committed_state(TransactionState {
-            started_seq: committed_seq,
-            committed_seq: Some(committed_seq),
-            write_keys: keys.clone(),
-            read_keys: HashSet::new(),
-            read_ranges: Vec::new(),
-        });
+        if inner.min_conflict_check_seq().is_none() {
+            // No active write transactions remain, so there is nobody left that can
+            // conflict with this committed state or any older committed state.
+            inner.recent_committed_txns.clear();
+        } else {
+            inner.track_recent_committed_state(TransactionState {
+                started_seq: committed_seq,
+                committed_seq: Some(committed_seq),
+                write_keys: keys(),
+                read_keys: HashSet::new(),
+                read_ranges: Vec::new(),
+            });
+        }
 
         // update the last_committed_seq, so the writes will be visible to the readers.
         inner.oracle.advance_committed_seq(committed_seq);
@@ -469,7 +476,7 @@ mod tests {
 
         // Create and commit a transaction to populate recent_committed_txns
         let keys: HashSet<Bytes> = ["key1"].into_iter().map(Bytes::from).collect();
-        txn_manager.track_recent_committed_write_batch(&keys, 50);
+        txn_manager.track_recent_committed_write_batch(|| keys.clone(), 50);
 
         // Verify recent_committed_txns has content
         assert!(!txn_manager.inner.read().recent_committed_txns.is_empty());
@@ -715,7 +722,7 @@ mod tests {
             let _active_txn = txn_manager.new_txn_with_id(50, Uuid::new_v4());
             // Track without transaction ID (non-transactional write)
             let keys: HashSet<Bytes> = ["key1", "key2"].into_iter().map(Bytes::from).collect();
-            txn_manager.track_recent_committed_write_batch(&keys, 100);
+            txn_manager.track_recent_committed_write_batch(|| keys.clone(), 100);
         }),
         expected_recent_committed_txn: Some(TransactionState {
             started_seq: 100,
@@ -826,9 +833,9 @@ mod tests {
         let keys3: HashSet<Bytes> = ["key3"].into_iter().map(Bytes::from).collect();
 
         // Add committed transactions with different committed_seq values
-        txn_manager.track_recent_committed_write_batch(&keys1, 50); // committed_seq = 50
-        txn_manager.track_recent_committed_write_batch(&keys2, 100); // committed_seq = 100
-        txn_manager.track_recent_committed_write_batch(&keys3, 150); // committed_seq = 150
+        txn_manager.track_recent_committed_write_batch(|| keys1.clone(), 50); // committed_seq = 50
+        txn_manager.track_recent_committed_write_batch(|| keys2.clone(), 100); // committed_seq = 100
+        txn_manager.track_recent_committed_write_batch(|| keys3.clone(), 150); // committed_seq = 150
 
         // Verify we have all 3 committed transactions
         assert_eq!(txn_manager.inner.read().recent_committed_txns.len(), 3);
@@ -851,8 +858,8 @@ mod tests {
 
         // Add some committed transactions
         let keys: HashSet<Bytes> = ["key1", "key2"].into_iter().map(Bytes::from).collect();
-        txn_manager.track_recent_committed_write_batch(&keys, 100);
-        txn_manager.track_recent_committed_write_batch(&keys, 200);
+        txn_manager.track_recent_committed_write_batch(|| keys.clone(), 100);
+        txn_manager.track_recent_committed_write_batch(|| keys.clone(), 200);
 
         // Verify they exist
         assert_eq!(txn_manager.inner.read().recent_committed_txns.len(), 2);
@@ -870,9 +877,9 @@ mod tests {
 
         let keys: HashSet<Bytes> = ["key1", "key2"].into_iter().map(Bytes::from).collect();
 
-        txn_manager.track_recent_committed_write_batch(&keys, 100);
-        txn_manager.track_recent_committed_write_batch(&keys, 200);
-        txn_manager.track_recent_committed_write_batch(&keys, 300);
+        txn_manager.track_recent_committed_write_batch(|| keys.clone(), 100);
+        txn_manager.track_recent_committed_write_batch(|| keys.clone(), 200);
+        txn_manager.track_recent_committed_write_batch(|| keys.clone(), 300);
 
         let inner = txn_manager.inner.read();
         assert!(inner.recent_committed_txns.is_empty());
@@ -889,9 +896,9 @@ mod tests {
 
         // Create committed transactions with seq values around the boundary
         let keys: HashSet<Bytes> = ["key1"].into_iter().map(Bytes::from).collect();
-        txn_manager.track_recent_committed_write_batch(&keys, 99); // should be removed
-        txn_manager.track_recent_committed_write_batch(&keys, 100); // should be kept (equal)
-        txn_manager.track_recent_committed_write_batch(&keys, 101); // should be kept
+        txn_manager.track_recent_committed_write_batch(|| keys.clone(), 99); // should be removed
+        txn_manager.track_recent_committed_write_batch(|| keys.clone(), 100); // should be kept (equal)
+        txn_manager.track_recent_committed_write_batch(|| keys.clone(), 101); // should be kept
 
         // Trigger garbage collection - this will keep min_conflict_check_seq = 100
         txn_manager.drop_txn(&active_txn2);
@@ -932,7 +939,7 @@ mod tests {
 
         // Add a normal committed transaction
         let keys: HashSet<Bytes> = ["key1"].into_iter().map(Bytes::from).collect();
-        txn_manager.track_recent_committed_write_batch(&keys, 100);
+        txn_manager.track_recent_committed_write_batch(|| keys.clone(), 100);
 
         // Trigger garbage collection with min_conflict_check_seq = 150
         txn_manager.drop_txn(&active_txn2);
@@ -1041,8 +1048,8 @@ mod tests {
         // Create some old committed transactions (now they will be tracked since we have active txns)
         let keys1: HashSet<Bytes> = ["old_key1"].into_iter().map(Bytes::from).collect();
         let keys2: HashSet<Bytes> = ["old_key2"].into_iter().map(Bytes::from).collect();
-        txn_manager.track_recent_committed_write_batch(&keys1, 50);
-        txn_manager.track_recent_committed_write_batch(&keys2, 60);
+        txn_manager.track_recent_committed_write_batch(|| keys1.clone(), 50);
+        txn_manager.track_recent_committed_write_batch(|| keys2.clone(), 60);
 
         // Verify old committed transactions are kept (min_conflict_check_seq = 100)
         assert_eq!(txn_manager.inner.read().recent_committed_txns.len(), 2);
@@ -1242,14 +1249,15 @@ mod tests {
                     ExecutionEffect::Nothing
                 }
                 TxnOperation::Commit { txn_id, keys } => {
-                    let key_set = keys
+                    let key_set: HashSet<Bytes> = keys
                         .iter()
                         .map(|k: &String| Bytes::from(k.clone()))
                         .collect();
                     self.seq_counter += 10;
                     match txn_id {
                         None => {
-                            manager.track_recent_committed_write_batch(&key_set, self.seq_counter);
+                            manager
+                                .track_recent_committed_write_batch(|| key_set, self.seq_counter);
                             ExecutionEffect::CommitSuccess
                         }
                         Some(txn_id) => {

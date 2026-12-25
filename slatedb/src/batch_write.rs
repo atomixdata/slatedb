@@ -46,7 +46,8 @@ use crate::wal::{FlushResultFuture, WalWriter};
 use crate::{batch::WriteBatch, db::DbInner, db::WriteHandle, error::SlateDBError};
 use bytes::Bytes;
 use parking_lot::RwLockWriteGuard;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use tokio::sync::oneshot;
 
 pub(crate) const WRITE_BATCH_TASK_NAME: &str = "writer";
@@ -74,12 +75,30 @@ struct PreparedWrite {
     entries_size: u64,
 }
 
+/// A non-transactional batch that its caller converted to row entries before
+/// queueing it, so that the writer, which every write waits for, does not
+/// spend its time on that. See [`DbInner::prepare_entries`].
+pub(crate) struct PreparedEntries {
+    pub(crate) create_ts: i64,
+    /// The batch's entries. The caller sets their sequence number when it
+    /// queues the write.
+    pub(crate) entries: Vec<RowEntry>,
+    pub(crate) touched_segments: BTreeSet<Bytes>,
+    pub(crate) entries_size: u64,
+    /// A hash of each entry's key, for [`has_repeated_keys`]. Empty unless
+    /// the memtable prunes overwrites.
+    pub(crate) key_hashes: Vec<u64>,
+}
+
 /// A prepared non-transactional write in a group, waiting for the group's
 /// memtable insert.
 struct StagedWrite {
     write: PreparedWrite,
-    /// The batch's keys, recorded for conflict checks when it is published.
-    keys: HashSet<Bytes>,
+    /// The batch, kept for its keys: a transaction that is active when the
+    /// write is published checks them for conflicts.
+    batch: WriteBatch,
+    /// See [`PreparedEntries::key_hashes`].
+    key_hashes: Vec<u64>,
     done: oneshot::Sender<WriteBatchResult>,
     /// See [`WriteBatchRequest::ticket`].
     ticket: Option<oneshot::Sender<InsertTicket>>,
@@ -120,6 +139,9 @@ pub(crate) struct WriteBatchRequest {
     /// With caller inserts, receives the write's entries to insert into the
     /// memtable before `done`. Dropped unsent if the writer inserts them.
     pub(crate) ticket: Option<oneshot::Sender<InsertTicket>>,
+    /// The batch's entries if the caller prepared them, with caller inserts.
+    /// Otherwise the writer converts the batch.
+    pub(crate) prepared: Option<PreparedEntries>,
 }
 
 impl std::fmt::Debug for BatchWriterMessage {
@@ -191,16 +213,40 @@ impl WriteBatchEventHandler {
             done,
             txn: _,
             ticket,
+            prepared,
         } = request;
-        let result = self
-            .db_inner
-            .stage_write_batch(batch, &options, seq, self.wal_writer.as_deref_mut())
-            .await;
+        let wal_writer = self.wal_writer.as_deref_mut();
+        let result = match prepared {
+            Some(prepared) => {
+                self.db_inner
+                    .stage_prepared_entries(prepared, seq, wal_writer)
+                    .await
+            }
+            None => {
+                // A write that reaches the writer unprepared is hashed here.
+                let hash_keys =
+                    self.caller_inserts && self.db_inner.settings.memtable_prune_overwrites;
+                self.db_inner
+                    .stage_write_batch(&batch, &options, seq, wal_writer)
+                    .await
+                    .map(|staged| {
+                        staged.map(|write| {
+                            let key_hashes = if hash_keys {
+                                key_hashes(&write.entries)
+                            } else {
+                                Vec::new()
+                            };
+                            (write, key_hashes)
+                        })
+                    })
+            }
+        };
         match result {
-            Ok(Ok((write, keys))) => {
+            Ok(Ok((write, key_hashes))) => {
                 group.push(StagedWrite {
                     write,
-                    keys,
+                    batch,
+                    key_hashes,
                     done,
                     ticket,
                 });
@@ -250,11 +296,32 @@ impl WriteBatchEventHandler {
 
 /// Whether two writes of `group` share a key. Pruning inserts must then land
 /// in order, which callers inserting in parallel do not keep.
+///
+/// Compares the hashes that the callers took of their keys, so two keys with
+/// the same hash also count as shared. That only sends the group to the
+/// helper threads.
 fn has_repeated_keys(group: &[StagedWrite]) -> bool {
-    let mut seen = HashSet::with_capacity(group.iter().map(|staged| staged.keys.len()).sum());
-    group
+    if group.len() < 2 {
+        return false;
+    }
+    let mut hashes = Vec::with_capacity(group.iter().map(|staged| staged.key_hashes.len()).sum());
+    for staged in group {
+        hashes.extend_from_slice(&staged.key_hashes);
+    }
+    hashes.sort_unstable();
+    hashes.windows(2).any(|pair| pair[0] == pair[1])
+}
+
+/// The hash of each entry's key for [`has_repeated_keys`].
+fn key_hashes(entries: &[RowEntry]) -> Vec<u64> {
+    entries
         .iter()
-        .any(|staged| staged.keys.iter().any(|key| !seen.insert(key)))
+        .map(|entry| {
+            let mut hasher = DefaultHasher::new();
+            entry.key.hash(&mut hasher);
+            hasher.finish()
+        })
+        .collect()
 }
 
 /// Sends `error` to the caller of every write in `group`.
@@ -290,6 +357,7 @@ impl MessageHandler<BatchWriterMessage> for WriteBatchEventHandler {
                 done,
                 txn,
                 ticket: _,
+                prepared: _,
             }) => {
                 let wal_writer = self.wal_writer.as_deref_mut();
                 let result = self
@@ -471,9 +539,8 @@ impl DbInner {
             self.txn_manager
                 .track_recent_committed_txn(&txn.id(), commit_seq);
         } else {
-            let write_keys = batch.keys();
             self.txn_manager
-                .track_recent_committed_write_batch(&write_keys, commit_seq);
+                .track_recent_committed_write_batch(|| batch.keys(), commit_seq);
         }
 
         // insert a fail point to make it easier to test the case where the transaction is committed but
@@ -499,17 +566,16 @@ impl DbInner {
 
     /// Prepares a non-transactional write for a group. It stays out of the
     /// memtable and invisible to readers until [`Self::insert_staged_writes`]
-    /// and [`Self::publish_staged_writes`]. Returns the batch's keys for the
-    /// conflict tracking done when it is published.
+    /// and [`Self::publish_staged_writes`].
     async fn stage_write_batch(
         &self,
-        batch: WriteBatch,
+        batch: &WriteBatch,
         options: &WriteOptions,
         seq: u64,
         wal_writer: Option<&mut (dyn WalWriter + 'static)>,
-    ) -> Result<Result<(PreparedWrite, HashSet<Bytes>), SlateDBError>, SlateDBError> {
+    ) -> Result<Result<PreparedWrite, SlateDBError>, SlateDBError> {
         let prepared = match self
-            .prepare_write_batch(&batch, options, seq, None, wal_writer)
+            .prepare_write_batch(batch, options, seq, None, wal_writer)
             .await?
         {
             Ok(prepared) => prepared,
@@ -520,7 +586,77 @@ impl DbInner {
         self.db_stats
             .memtable_write_bytes
             .increment(prepared.entries_size);
-        Ok(Ok((prepared, batch.keys())))
+        Ok(Ok(prepared))
+    }
+
+    /// Converts a non-transactional batch to row entries on its caller's
+    /// task, before the write is queued. The entries have no sequence number
+    /// yet: the caller sets it when it queues the write.
+    pub(crate) async fn prepare_entries(
+        &self,
+        batch: &WriteBatch,
+        options: &WriteOptions,
+    ) -> Result<PreparedEntries, SlateDBError> {
+        let _options = options;
+        #[cfg(not(dst))]
+        let create_ts = self.mono_clock.now().await?;
+        #[cfg(dst)]
+        // Force the current timestamp for DST operations. See #719 for details.
+        let create_ts = options.now;
+        let (entries, touched_segments, entries_size) = batch
+            .extract_entries(
+                0,
+                create_ts,
+                self.settings.default_ttl_millis,
+                self.flush_merge_operator.clone(),
+                self.segment_extractor.as_deref(),
+            )
+            .await?;
+        let key_hashes = if self.settings.memtable_prune_overwrites {
+            key_hashes(&entries)
+        } else {
+            Vec::new()
+        };
+        Ok(PreparedEntries {
+            create_ts,
+            entries,
+            touched_segments,
+            entries_size,
+            key_hashes,
+        })
+    }
+
+    /// Stages a write whose caller prepared its entries: checks its segments,
+    /// appends it to the WAL and returns it with its key hashes. Like
+    /// [`Self::stage_write_batch`] otherwise.
+    async fn stage_prepared_entries(
+        &self,
+        prepared: PreparedEntries,
+        seq: u64,
+        wal_writer: Option<&mut (dyn WalWriter + 'static)>,
+    ) -> Result<Result<(PreparedWrite, Vec<u64>), SlateDBError>, SlateDBError> {
+        let PreparedEntries {
+            create_ts,
+            entries,
+            touched_segments,
+            entries_size,
+            key_hashes,
+        } = prepared;
+        if let Err(error) = self.validate_segment_antichain(&touched_segments) {
+            return Ok(Err(error));
+        }
+        self.append_to_wal(&entries, wal_writer).await?;
+        // increment memtable_write_bytes by the size of the keys and values inserted into the memtable
+        // after merge operators and overwrites are collapsed
+        self.db_stats.memtable_write_bytes.increment(entries_size);
+        let write = PreparedWrite {
+            seq,
+            create_ts,
+            entries,
+            touched_segments,
+            entries_size,
+        };
+        Ok(Ok((write, key_hashes)))
     }
 
     /// Inserts a group of staged writes into the active memtable, with the
@@ -618,7 +754,7 @@ impl DbInner {
                 |_| { Err(SlateDBError::from(std::io::Error::other("oops"))) }
             );
             self.txn_manager
-                .track_recent_committed_write_batch(&staged.keys, staged.write.seq);
+                .track_recent_committed_write_batch(|| staged.batch.keys(), staged.write.seq);
             fail_point!(
                 Arc::clone(&self.fp_registry),
                 "write-batch-post-commit",
@@ -681,17 +817,7 @@ impl DbInner {
             return Ok(Err(error));
         }
 
-        if let Some(wal_writer) = wal_writer {
-            assert!(self.wal_enabled);
-            // WAL entries must be appended to the wal buffer atomically. Otherwise,
-            // the WAL buffer might flush the entries in the middle of the batch, which
-            // would violate the guarantee that batches are written atomically. We do
-            // this by appending the entire entry batch in a single call to the WAL buffer,
-            // which holds a write lock during the append.
-            wal_writer.append(&entries).await?;
-        } else {
-            assert!(!self.wal_enabled);
-        }
+        self.append_to_wal(&entries, wal_writer).await?;
         Ok(Ok(PreparedWrite {
             seq: commit_seq,
             create_ts: now,
@@ -699,6 +825,26 @@ impl DbInner {
             touched_segments,
             entries_size,
         }))
+    }
+
+    /// Appends a batch's entries to the WAL, if there is one.
+    async fn append_to_wal(
+        &self,
+        entries: &[RowEntry],
+        wal_writer: Option<&mut (dyn WalWriter + 'static)>,
+    ) -> Result<(), SlateDBError> {
+        if let Some(wal_writer) = wal_writer {
+            assert!(self.wal_enabled);
+            // WAL entries must be appended to the wal buffer atomically. Otherwise,
+            // the WAL buffer might flush the entries in the middle of the batch, which
+            // would violate the guarantee that batches are written atomically. We do
+            // this by appending the entire entry batch in a single call to the WAL buffer,
+            // which holds a write lock during the append.
+            wal_writer.append(entries).await?;
+        } else {
+            assert!(!self.wal_enabled);
+        }
+        Ok(())
     }
 
     fn maybe_freeze_current_memtable(
@@ -1026,6 +1172,7 @@ mod tests {
                 done,
                 txn: None,
                 ticket: None,
+                prepared: None,
             }),
             rx,
         )
