@@ -1,4 +1,5 @@
 use crate::bytes_range::BytesRange;
+use crate::commit_queue::{Committed, PublishedWrite};
 use crate::oracle::{DbOracle, Oracle};
 use crate::utils::IdGenerator;
 use bytes::Bytes;
@@ -263,6 +264,44 @@ impl TransactionManager {
 
         // update the last_committed_seq, so the writes will be visible to the readers.
         inner.oracle.advance_committed_seq(committed_seq);
+    }
+
+    /// Tracks `writes`, which are in sequence order, like
+    /// [`Self::track_recent_committed_txn`] and
+    /// [`Self::track_recent_committed_write_batch`] do one at a time, and
+    /// makes them visible to readers together.
+    pub(crate) fn track_recent_commits(&self, writes: &[PublishedWrite]) {
+        let Some(last) = writes.last() else {
+            return;
+        };
+        let mut inner = self.inner.write();
+        for write in writes {
+            match &write.committed {
+                Committed::Transaction(txn_id) => {
+                    if let Some(mut txn_state) = inner.active_txns.remove(txn_id) {
+                        txn_state.mark_as_committed(write.seq);
+                        inner.track_recent_committed_state(txn_state);
+                    }
+                }
+                Committed::Batch(batch) => {
+                    if inner.min_conflict_check_seq().is_none() {
+                        // No active write transactions remain, so there is nobody left that
+                        // can conflict with this committed state or any older committed state.
+                        inner.recent_committed_txns.clear();
+                    } else {
+                        inner.track_recent_committed_state(TransactionState {
+                            started_seq: write.seq,
+                            committed_seq: Some(write.seq),
+                            write_keys: batch.keys(),
+                            read_keys: HashSet::new(),
+                            read_ranges: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+        // update the last_committed_seq, so the writes will be visible to the readers.
+        inner.oracle.advance_committed_seq(last.seq);
     }
 
     /// The min started_seq of all active transactions. This value

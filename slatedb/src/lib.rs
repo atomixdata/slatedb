@@ -115,6 +115,7 @@ mod bytes_generator;
 mod bytes_range;
 mod checkpoint;
 mod clone;
+mod commit_queue;
 #[cfg(feature = "compaction_filters")]
 mod compaction_filter;
 #[cfg(feature = "compaction_filters")]

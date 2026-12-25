@@ -881,9 +881,19 @@ pub struct Settings {
     #[serde(default)]
     pub memtable_prune_overwrites: bool,
 
-    /// Makes the callers of a write group insert their own entries into the
-    /// memtable, in parallel, instead of the writer and its helper threads.
-    /// The writer still orders the group and makes it visible.
+    /// Makes each write outside a transaction insert its own entries into
+    /// the memtable, on its caller's thread, instead of queueing them for the
+    /// writer task. The write takes its sequence number under a short lock,
+    /// and its insert waits for no other write. Writes still become visible
+    /// in sequence order: a write is visible once every write before it is
+    /// inserted. Reads that set [`ReadOptions::dirty`] or
+    /// [`ScanOptions::dirty`] see a write as soon as it is inserted.
+    ///
+    /// The writer task still appends every write to the WAL, in sequence
+    /// order, and commits transactions. A write returns once it is visible,
+    /// which can be before the writer task has appended it to the WAL. Use
+    /// [`WriteHandle::await_durable`](crate::WriteHandle::await_durable) to
+    /// wait until the write is durable.
     ///
     /// Default: false
     #[serde(default)]

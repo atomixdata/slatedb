@@ -500,7 +500,15 @@ impl KVTable {
 
     pub(crate) fn metadata(&self) -> KVTableMetadata {
         let entry_num = self.map.len();
+        // A thread that prunes a row may subtract its size before the thread
+        // that inserted the row has added it, so the count can dip below zero
+        // for a moment.
         let entries_size_in_bytes = self.entries_size_in_bytes.load(Ordering::Relaxed);
+        let entries_size_in_bytes = if entries_size_in_bytes > isize::MAX as usize {
+            0
+        } else {
+            entries_size_in_bytes
+        };
         let last_tick = self.last_tick.load(SeqCst);
         let last_seq = self.last_seq().unwrap_or(0);
         let first_seq = self.first_seq().unwrap_or(0);
@@ -634,9 +642,19 @@ impl KVTable {
 
     /// Inserts `rows` like [`Self::put`], but updates the table's tick,
     /// sequence and size statistics once for all of them. Threads inserting
-    /// chunks of one group concurrently would otherwise contend on those
-    /// shared counters for every row.
+    /// concurrently would otherwise contend on those shared counters for
+    /// every row.
     pub(crate) fn put_all(&self, rows: Vec<RowEntry>) {
+        self.put_rows(rows, false);
+    }
+
+    /// Inserts `rows` like [`Self::put_and_prune_overwritten`], but updates
+    /// the table's statistics once for all of them, like [`Self::put_all`].
+    pub(crate) fn put_all_and_prune_overwritten(&self, rows: Vec<RowEntry>) {
+        self.put_rows(rows, true);
+    }
+
+    fn put_rows(&self, rows: Vec<RowEntry>, prune: bool) {
         let mut last_tick = None;
         let mut last_seq = 0;
         let mut first_seq = u64::MAX;
@@ -648,12 +666,20 @@ impl KVTable {
             first_seq = first_seq.min(row.seq);
         }
         // As in `put`, the bounds cover the rows before they are inserted.
+        // A bound that already covers the rows is left alone: concurrent
+        // writers then share its cache line instead of taking turns to own it.
         if let Some(tick) = last_tick {
-            self.last_tick.fetch_max(tick, SeqCst);
+            if self.last_tick.load(SeqCst) < tick {
+                self.last_tick.fetch_max(tick, SeqCst);
+            }
         }
         if !rows.is_empty() {
-            self.last_seq.fetch_max(last_seq, SeqCst);
-            self.first_seq.fetch_min(first_seq, SeqCst);
+            if self.last_seq.load(SeqCst) < last_seq {
+                self.last_seq.fetch_max(last_seq, SeqCst);
+            }
+            if self.first_seq.load(SeqCst) > first_seq {
+                self.first_seq.fetch_min(first_seq, SeqCst);
+            }
         }
 
         let mut added = 0;
@@ -662,18 +688,31 @@ impl KVTable {
             let internal_key = SequencedKey::new(row.key.clone(), row.seq);
             let previous_size = Cell::new(None);
             added += row.estimated_size();
-            self.map.compare_insert(internal_key, row, |previous_row| {
+            let new_is_merge = matches!(row.value, ValueDeletable::Merge(_));
+            let entry = self.map.compare_insert(internal_key, row, |previous_row| {
                 // See `put`: the last call sets the size of the replaced row.
                 previous_size.set(Some(previous_row.estimated_size()));
                 true
             });
             removed += previous_size.take().unwrap_or(0);
+            // As in `put_and_prune_overwritten`: prune the next older version
+            // of the same key, unless the new row is a merge.
+            if prune && !new_is_merge {
+                let user_key = &entry.key().user_key;
+                if let Some(older) = entry.next().filter(|e| e.key().user_key == *user_key) {
+                    if older.remove() {
+                        removed += older.value().estimated_size();
+                    }
+                }
+            }
         }
-        // Add first so the count never wraps below zero in between.
+        // Add first so that this thread never takes the count below zero.
         self.entries_size_in_bytes
             .fetch_add(added, Ordering::Relaxed);
-        self.entries_size_in_bytes
-            .fetch_sub(removed, Ordering::Relaxed);
+        if removed > 0 {
+            self.entries_size_in_bytes
+                .fetch_sub(removed, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn durable_watcher(&self) -> WatchableOnceCellReader<Result<(), SlateDBError>> {

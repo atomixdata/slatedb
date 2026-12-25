@@ -48,6 +48,7 @@ use crate::batch_write::{
 };
 use crate::bytes_range::{ByteRangeBounds, BytesRange};
 use crate::clock::MonotonicClock;
+use crate::commit_queue::CommitQueue;
 use crate::config::{
     CloseOptions, FlushOptions, FlushType, MergeOptions, PutOptions, ReadOptions, ScanOptions,
     Settings, WriteOptions,
@@ -59,9 +60,8 @@ use crate::db_state::{collect_touched_segments, DbState, SsTableHandle, SsTableI
 use crate::db_stats::DbStats;
 use crate::error::SlateDBError;
 use crate::manifest::{Manifest, VersionedManifest};
-use crate::mem_table::KVTableMetadata;
+use crate::mem_table::{KVTable, KVTableMetadata};
 use crate::memtable_flusher::{FlushResult, FlushTarget, MemtableFlusher};
-use crate::memtable_insert::InsertTicket;
 use crate::merge_operator::{instrument_merge_operator, MergeOperatorType};
 use crate::oracle::{DbOracle, Oracle};
 use crate::prefix_extractor::PrefixExtractor;
@@ -85,47 +85,69 @@ pub use builder::DbReaderBuilder;
 
 pub(crate) mod builder;
 
-/// A write in the writer's queue, with its sequence number. See
+/// A write that has its place in the order of writes. See
 /// [`DbInner::enqueue_write`].
-pub(crate) struct QueuedWrite {
-    seq: u64,
-    ticket_rx: Option<tokio::sync::oneshot::Receiver<InsertTicket>>,
-    rx: tokio::sync::oneshot::Receiver<WriteBatchResult>,
+pub(crate) enum QueuedWrite {
+    /// The writer task applies the write and replies. `seq` is `None` for a
+    /// transaction's commit when callers insert their own writes: the writer
+    /// task gives it a sequence number when it applies it.
+    Queued {
+        seq: Option<u64>,
+        rx: tokio::sync::oneshot::Receiver<WriteBatchResult>,
+    },
+    /// The caller inserted the write's entries into the memtable. The write
+    /// is visible once every write before it is inserted too.
+    Inserted { seq: u64, create_ts: i64 },
 }
 
 impl QueuedWrite {
-    /// Waits until the write is in the memtable and visible to readers,
-    /// inserting its entries if the writer hands them back.
-    pub(crate) async fn applied(self) -> Result<WriteHandle, SlateDBError> {
-        // The ticket comes before the result, or is dropped unsent.
-        if let Some(ticket_rx) = self.ticket_rx {
-            if let Ok(ticket) = ticket_rx.await {
-                ticket.insert();
-            }
+    /// The write's sequence number, if it has one yet.
+    fn seq(&self) -> Option<u64> {
+        match self {
+            QueuedWrite::Queued { seq, .. } => *seq,
+            QueuedWrite::Inserted { seq, .. } => Some(*seq),
         }
-        self.rx.await?
     }
 }
 
-/// A write that has its sequence number and its place in the write queue,
-/// returned by [`Db::enqueue_write_with_options`]. Every later write is
-/// ordered after it, but readers don't see it until [`Self::applied`]
-/// returns.
-pub struct PendingWrite(QueuedWrite);
+/// A write that has its sequence number and its place in the order of
+/// writes, returned by [`Db::enqueue_write_with_options`]. Every later write
+/// is ordered after it.
+pub struct PendingWrite {
+    inner: Arc<DbInner>,
+    seq: u64,
+    write: QueuedWrite,
+}
 
 impl PendingWrite {
     /// The write's sequence number.
     pub fn seqnum(&self) -> u64 {
-        self.0.seq
+        self.seq
     }
 
     /// Waits until the write is in the memtable and visible to readers, as
     /// [`Db::write_with_options`] does. Every write with a lower sequence
-    /// number is visible by then too. Dropping the future may leave the
-    /// write unapplied for a while, but the writer still applies it.
+    /// number is visible by then too. Returns the write's handle, or the
+    /// error that failed the write.
+    ///
+    /// ## Cancel safety
+    ///
+    /// Dropping the future does not undo the write. Without
+    /// [`Settings::caller_inserts`], the writer task may not have applied the
+    /// write yet, but it still applies it. With it, the write is already in
+    /// the memtable and becomes visible once every earlier write is.
     pub async fn applied(self) -> Result<WriteHandle, crate::Error> {
-        self.0.applied().await.map_err(Into::into)
+        self.inner.applied(self.write).await.map_err(Into::into)
     }
+}
+
+/// What a write reads and updates as it takes its sequence number, under
+/// [`DbInner::write_queue`].
+#[derive(Default)]
+pub(crate) struct WriteQueue {
+    /// The active memtable's table, for writes that insert their own
+    /// entries. `None` until the first of them and after each freeze.
+    pub(crate) table: Option<Arc<KVTable>>,
 }
 
 pub(crate) struct DbInner {
@@ -135,11 +157,13 @@ pub(crate) struct DbInner {
     pub(crate) memtable_flusher: Arc<MemtableFlusher>,
     pub(crate) write_notifier: SafeSender<BatchWriterMessage>,
     /// Held while a write takes its sequence number and joins the writer's
-    /// queue. See [`DbInner::enqueue_write`].
-    pub(crate) write_queue: parking_lot::Mutex<()>,
-    /// Whether callers insert their own grouped writes into the memtable. See
+    /// queue or the commit queue. See [`DbInner::enqueue_write`].
+    pub(crate) write_queue: parking_lot::Mutex<WriteQueue>,
+    /// Whether callers insert their own writes into the memtable. See
     /// [`Settings::caller_inserts`](crate::config::Settings::caller_inserts).
     pub(crate) caller_inserts: bool,
+    /// The writes that callers are inserting, in sequence order.
+    pub(crate) commits: CommitQueue,
     pub(crate) db_stats: DbStats,
     /// Kept alive so the underlying `MetricsRecorder` is not dropped while
     /// metric handles in `DbStats` (and other stats structs) are still in use.
@@ -236,8 +260,9 @@ impl DbInner {
             table_store,
             wal_observer,
             write_notifier,
-            write_queue: parking_lot::Mutex::new(()),
+            write_queue: parking_lot::Mutex::new(WriteQueue::default()),
             caller_inserts,
+            commits: CommitQueue::new(),
             db_stats,
             mono_clock,
             system_clock,
@@ -329,15 +354,33 @@ impl DbInner {
         options: &WriteOptions,
         txn: Option<DbTransaction>,
     ) -> Result<WriteHandle, SlateDBError> {
-        self.enqueue_write(batch, options, txn)
-            .await?
-            .applied()
-            .await
+        let write = self.enqueue_write(batch, options, txn).await?;
+        self.applied(write).await
     }
 
-    /// Queues a write with its sequence number, after any backpressure. The
-    /// write is ordered after every write queued before it, but it is not in
-    /// the memtable or visible to readers until [`QueuedWrite::applied`].
+    /// Writes a batch and returns once it is in the memtable. When callers
+    /// insert their own writes, the batch may not be visible yet: see
+    /// [`Db::insert_with_options`].
+    pub(crate) async fn insert_with_options(
+        &self,
+        batch: WriteBatch,
+        options: &WriteOptions,
+    ) -> Result<WriteHandle, SlateDBError> {
+        match self.enqueue_write(batch, options, None).await? {
+            QueuedWrite::Queued { rx, .. } => rx.await?,
+            QueuedWrite::Inserted { seq, create_ts } => Ok(self.write_handle(seq, create_ts)),
+        }
+    }
+
+    /// Gives a write its place in the order of writes, after any
+    /// backpressure. Readers may not see it until [`Self::applied`] returns.
+    ///
+    /// When callers insert their own writes, a write outside a transaction
+    /// takes its sequence number and inserts its entries into the memtable
+    /// here, on the caller's thread. Otherwise the write is queued for the
+    /// writer task, which applies it: with its sequence number, or without
+    /// one if callers insert, since the writer then numbers a transaction's
+    /// commit when it applies it.
     pub(crate) async fn enqueue_write(
         &self,
         batch: WriteBatch,
@@ -351,50 +394,55 @@ impl DbInner {
             return Err(SlateDBError::EmptyBatch);
         }
 
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let (ticket, ticket_rx) = if txn.is_none() && self.caller_inserts {
-            let (ticket, ticket_rx) = tokio::sync::oneshot::channel();
-            (Some(ticket), Some(ticket_rx))
-        } else {
-            (None, None)
-        };
-
         self.maybe_apply_backpressure().await?;
-        // With caller inserts, the caller also converts the batch to entries.
-        // The writer orders every write, so this work stays off its task.
-        let mut prepared = if txn.is_none() && self.caller_inserts {
-            Some(self.prepare_entries(&batch, options).await?)
-        } else {
-            None
-        };
+        if self.caller_inserts && txn.is_none() {
+            // The caller converts the batch to entries too, before it takes
+            // the write queue lock.
+            let prepared = self.prepare_entries(&batch, options).await?;
+            return self.insert_write(batch, options, prepared);
+        }
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
         // Assigning the sequence number and queueing under one lock keeps the
         // queue in sequence order, which the WAL and publishing follow.
-        let seq = {
-            let _queue = self.write_queue.lock();
-            let seq = self.assign_seq(options)?;
-            if let Some(prepared) = &mut prepared {
-                for entry in &mut prepared.entries {
-                    entry.seq = seq;
-                }
-            }
-            self.write_notifier
-                .send(BatchWriterMessage::WriteBatch(WriteBatchRequest {
-                    batch,
-                    options: options.clone(),
-                    seq,
-                    done: tx,
-                    txn,
-                    ticket,
-                    prepared,
-                }))?;
-            seq
+        let _queue = self.write_queue.lock();
+        let seq = if self.caller_inserts {
+            None
+        } else {
+            Some(self.assign_seq(options)?)
         };
-        Ok(QueuedWrite { seq, ticket_rx, rx })
+        self.write_notifier
+            .send(BatchWriterMessage::WriteBatch(WriteBatchRequest {
+                batch,
+                options: options.clone(),
+                seq,
+                done: tx,
+                txn,
+            }))?;
+        Ok(QueuedWrite::Queued { seq, rx })
+    }
+
+    /// Waits until a queued write is in the memtable and visible to readers,
+    /// with every write before it.
+    pub(crate) async fn applied(&self, write: QueuedWrite) -> Result<WriteHandle, SlateDBError> {
+        match write {
+            QueuedWrite::Queued { rx, .. } => rx.await?,
+            QueuedWrite::Inserted { seq, create_ts } => {
+                if self.oracle.last_committed_seq() < seq {
+                    self.commits.published(seq).await?;
+                }
+                Ok(self.write_handle(seq, create_ts))
+            }
+        }
+    }
+
+    fn write_handle(&self, seq: u64, create_ts: i64) -> WriteHandle {
+        WriteHandle::new_with_waiter(seq, create_ts, self.status_manager.durability_waiter())
     }
 
     /// The next sequence number, or the one the options supply, which must be
     /// above every sequence number assigned so far. Call under `write_queue`.
-    fn assign_seq(&self, options: &WriteOptions) -> Result<u64, SlateDBError> {
+    pub(crate) fn assign_seq(&self, options: &WriteOptions) -> Result<u64, SlateDBError> {
         if options.seqnum == 0 {
             return Ok(self.oracle.next_seq());
         }
@@ -1840,18 +1888,71 @@ impl Db {
             .map_err(Into::into)
     }
 
-    /// Queues a batch like [`Self::write_with_options`], but returns once it
-    /// has its sequence number and its place in the write queue, before it
-    /// is in the memtable. Await [`PendingWrite::applied`] for the rest.
+    /// Queues a batch of put/delete operations to write atomically, and
+    /// returns once the batch has its sequence number and its place in the
+    /// order of writes. Every later write is ordered after it. Await
+    /// [`PendingWrite::applied`] to wait until readers see the batch.
+    ///
+    /// Without [`Settings::caller_inserts`], this returns before the batch is
+    /// in the memtable: the writer task inserts it later. With it, this
+    /// inserts the batch into the memtable before it returns. Reads that set
+    /// [`ReadOptions::dirty`] then see the batch. Other reads see it once
+    /// every write with a lower sequence number is in the memtable too.
+    ///
+    /// This does not wait for the batch to become durable. Call
+    /// [`WriteHandle::await_durable`] on the handle that
+    /// [`PendingWrite::applied`] returns to wait for that.
+    ///
+    /// ## Arguments
+    /// - `batch`: the batch of put/delete operations to write
+    /// - `options`: the write options to use
+    ///
+    /// ## Errors
+    /// - `Error`: if there was an error queueing the batch.
     pub async fn enqueue_write_with_options(
         &self,
         batch: WriteBatch,
         options: &WriteOptions,
     ) -> Result<PendingWrite, crate::Error> {
+        let write = self.inner.enqueue_write(batch, options, None).await?;
+        let seq = write
+            .seq()
+            .expect("a write outside a transaction has its sequence number once queued");
+        Ok(PendingWrite {
+            inner: Arc::clone(&self.inner),
+            seq,
+            write,
+        })
+    }
+
+    /// Writes a batch of put/delete operations atomically, and returns once
+    /// the batch is in the memtable.
+    ///
+    /// With [`Settings::caller_inserts`], this does not wait for the writes
+    /// with lower sequence numbers to be in the memtable. Until they are,
+    /// only reads that set [`ReadOptions::dirty`] or [`ScanOptions::dirty`]
+    /// see the batch. Use this when the application keeps its own readers
+    /// away from writes in progress and reads with `dirty`. Without the
+    /// setting, this returns once the batch is visible to every reader.
+    ///
+    /// This does not wait for the batch to become durable. Call
+    /// [`WriteHandle::await_durable`] on the returned handle to wait for
+    /// that.
+    ///
+    /// ## Arguments
+    /// - `batch`: the batch of put/delete operations to write
+    /// - `options`: the write options to use
+    ///
+    /// ## Errors
+    /// - `Error`: if there was an error writing the batch.
+    pub async fn insert_with_options(
+        &self,
+        batch: WriteBatch,
+        options: &WriteOptions,
+    ) -> Result<WriteHandle, crate::Error> {
         self.inner
-            .enqueue_write(batch, options, None)
+            .insert_with_options(batch, options)
             .await
-            .map(PendingWrite)
             .map_err(Into::into)
     }
 
@@ -4992,8 +5093,48 @@ mod tests {
         }
     }
 
-    /// With `caller_inserts`, the writes of a group insert their own entries,
-    /// and every write is readable after it returns.
+    /// Inserted writes get consecutive sequence numbers, and each is readable
+    /// once its insert returns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_insert_with_options() {
+        for caller_inserts in [false, true] {
+            let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let db = Db::builder("/tmp/test_insert_with_options", object_store)
+                .with_settings(Settings {
+                    caller_inserts,
+                    ..test_db_options(0, 1024 * 1024, None)
+                })
+                .build()
+                .await
+                .unwrap();
+            let dirty = ReadOptions::default().with_dirty(true);
+            let mut seqs = Vec::new();
+            for key in 0..64u32 {
+                let mut batch = WriteBatch::new();
+                batch.put(key.to_be_bytes(), key.to_le_bytes());
+                let handle = db
+                    .insert_with_options(batch, &WriteOptions::default())
+                    .await
+                    .unwrap();
+                seqs.push(handle.seqnum());
+                let value = db
+                    .get_with_options(key.to_be_bytes(), &dirty)
+                    .await
+                    .unwrap();
+                assert_eq!(value.as_deref(), Some(&key.to_le_bytes()[..]));
+            }
+            assert!(seqs.windows(2).all(|pair| pair[0] + 1 == pair[1]));
+            // No write is in progress, so every reader sees them all.
+            for key in 0..64u32 {
+                let value = db.get(key.to_be_bytes()).await.unwrap();
+                assert_eq!(value.as_deref(), Some(&key.to_le_bytes()[..]));
+            }
+            db.close().await.unwrap();
+        }
+    }
+
+    /// With `caller_inserts`, each write inserts its own entries, and every
+    /// write is readable after it returns.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_caller_inserts_setting() {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
