@@ -106,7 +106,8 @@ pub(crate) enum BatchWriterMessage {
     /// Append a write's entries to the WAL, when callers insert their own
     /// writes. Sent in sequence order, under the write queue lock.
     WalAppend {
-        /// The write's entries, which share its sequence number.
+        /// The write's entries, which share its sequence number. The writer
+        /// task joins the entries of consecutive writes into one append.
         entries: Vec<RowEntry>,
     },
     /// Request a deferred WAL flush and optionally freeze the active memtable.
@@ -401,14 +402,23 @@ impl MessageHandler<BatchWriterMessage> for WriteBatchEventHandler {
     /// flush first applies the writes queued before it.
     ///
     /// When callers insert their own writes, the messages are WAL appends,
-    /// transaction commits and flushes, handled one at a time.
+    /// transaction commits and flushes, handled one at a time. Consecutive
+    /// WAL appends go to the WAL as one append, so that the WAL writes and
+    /// acknowledges them together.
     async fn handle_batch(
         &mut self,
         messages: Vec<BatchWriterMessage>,
     ) -> Result<(), SlateDBError> {
         if self.caller_inserts {
-            let mut messages = messages.into_iter();
-            while let Some(message) = messages.next() {
+            let mut messages = messages.into_iter().peekable();
+            while let Some(mut message) = messages.next() {
+                if let BatchWriterMessage::WalAppend { entries } = &mut message {
+                    while let Some(BatchWriterMessage::WalAppend { entries: next }) = messages
+                        .next_if(|next| matches!(next, BatchWriterMessage::WalAppend { .. }))
+                    {
+                        entries.extend(next);
+                    }
+                }
                 if let Err(error) = self.handle(message).await {
                     messages.for_each(|message| fail_message(message, &error));
                     return Err(error);
@@ -2590,6 +2600,36 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, SlateDBError::Fenced));
+        db.close().await.unwrap();
+    }
+
+    /// Consecutive WAL appends reach the WAL as one append. A message of
+    /// another kind ends the run.
+    #[tokio::test]
+    async fn test_handle_batch_joins_wal_appends() {
+        let db = open_caller_inserts_db("/tmp/test_handle_batch_joins_wal_appends").await;
+        let appends = Arc::new(Mutex::new(Vec::new()));
+        let wal_writer = Box::new(RecordingWalWriter {
+            inner: FakeWalWriter::new(7),
+            appends: appends.clone(),
+        });
+        let mut handler = WriteBatchEventHandler::new(db.inner.clone(), Some(wal_writer), 1);
+
+        let append = |seq| BatchWriterMessage::WalAppend {
+            entries: vec![RowEntry::new_value(b"key", b"value", seq)],
+        };
+        let (done, done_rx) = oneshot::channel();
+        handler
+            .handle_batch(vec![
+                append(1),
+                append(2),
+                BatchWriterMessage::CutWal { seq: 2, done },
+                append(3),
+            ])
+            .await
+            .unwrap();
+        done_rx.await.unwrap().unwrap();
+        assert_eq!(*appends.lock(), vec![vec![1, 2], vec![3]]);
         db.close().await.unwrap();
     }
 
